@@ -176,10 +176,10 @@
           </div>
         </div>
         <ol>
-          <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于本机</code> 连点 7 次 HarmonyOS 版本；再到 <code>系统和更新 → 开发人员选项</code> 打开 <strong>USB 调试</strong>，插线时勾选「始终允许」。</li>
-          <li><strong>插线自动打通</strong>：电脑端常驻托盘运行，插上 Pura 90 Pro 后左侧卡片显示「已连接」即代表纯 USB 隧道就绪。</li>
-          <li><strong>手机浏览器打开地址</strong>：在华为自带浏览器访问 <code class="mono" id="guideUrl">http://127.0.0.1:18899</code>（可关 Wi-Fi、开飞行模式）。</li>
-          <li><strong>添加到桌面当小程序</strong>：在华为浏览器点底部菜单「添加至桌面 / 添加书签」，以后插线点图标即开，多文件还能「一键打包带走」。</li>
+          <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于本机</code> 连点 7 次版本号开启开发者模式；再在 <code>开发人员选项</code> 中打开 <strong>USB 调试</strong>，插线时勾选「始终允许」。</li>
+          <li><strong>双引擎自动识别</strong>：支持 <strong>纯血鸿蒙 5/6/7（HDC）</strong> 与 <strong>鸿蒙 2/3/4 及所有安卓手机（ADB）</strong>，插上线待左侧显示「已连接」即代表纯 USB 隧道就绪（甚至可同时接两台手机）。</li>
+          <li><strong>手机浏览器打开地址</strong>：扫码或用手机浏览器访问 <code class="mono" id="guideUrl">http://127.0.0.1:18899</code>（可关 Wi-Fi、开飞行模式）。</li>
+          <li><strong>添加到桌面当小程序</strong>：在浏览器菜单点「添加至桌面 / 添加书签」，以后插线点图标即开，多文件还能「一键打包带走」。</li>
         </ol>
       </div>
       <div class="modal-foot">
@@ -207,14 +207,18 @@
               <button class="btn" id="chooseRecvBtn">更改</button>
             </div>
           </label>
+          <label class="field">
+            <span>USB 转发端口（修改后重启生效）</span>
+            <input id="cfgPort" type="number" min="1024" max="65535" class="mono" />
+          </label>
           <div class="field-grid">
             <label class="field">
-              <span>USB 转发端口（修改后重启生效）</span>
-              <input id="cfgPort" type="number" min="1024" max="65535" class="mono" />
+              <span>自定义 hdc.exe（纯血鸿蒙，留空自动探测）</span>
+              <input id="cfgHdcPath" type="text" placeholder="自动探测" class="mono" />
             </label>
             <label class="field">
-              <span>自定义 hdc.exe 路径（留空自动探测）</span>
-              <input id="cfgHdcPath" type="text" placeholder="自动探测" class="mono" />
+              <span>自定义 adb.exe（鸿蒙 4 / 安卓，留空自动探测）</span>
+              <input id="cfgAdbPath" type="text" placeholder="自动探测" class="mono" />
             </label>
           </div>
         </div>
@@ -290,7 +294,7 @@
       <div class="modal-foot space-between">
         <div class="foot-left">
           <button class="ghost-btn danger" id="quitAppBtn">完全退出程序</button>
-          <span class="version-tag mono" id="appVersionTag">v1.2.0</span>
+          <span class="version-tag mono" id="appVersionTag">v1.3.0</span>
         </div>
         <div class="foot-right">
           <button class="btn" data-close="settingsModal">取消</button>

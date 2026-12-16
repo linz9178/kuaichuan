@@ -68,6 +68,7 @@
     chooseRecvBtn: document.getElementById('chooseRecvBtn'),
     cfgPort: document.getElementById('cfgPort'),
     cfgHdcPath: document.getElementById('cfgHdcPath'),
+    cfgAdbPath: document.getElementById('cfgAdbPath'),
     prefAutoCopyPhone: document.getElementById('prefAutoCopyPhone'),
     prefAutoSyncPC: document.getElementById('prefAutoSyncPC'),
     prefMinimizeTray: document.getElementById('prefMinimizeTray'),
@@ -155,13 +156,17 @@
       unauthorized: '等待授权',
       connecting: '连接中',
       disconnected: '未连接手机',
-      no_hdc: '缺少 hdc',
+      no_hdc: '缺少驱动工具',
       error: '连接异常',
     };
     const st = usb.state || 'disconnected';
     els.usbDot.className = 'usb-dot ' + st;
     els.miniDot.className = 'mini-status-dot ' + st;
-    els.usbStateText.textContent = labels[st] || st;
+    let stateLabel = labels[st] || st;
+    if (st === 'connected' && usb.engine) {
+      stateLabel = `已连接 · ${String(usb.engine).toUpperCase()}`;
+    }
+    els.usbStateText.textContent = stateLabel;
 
     const sub = usb.osVersion || usb.message || '请连接数据线';
     els.usbSub.textContent = sub;
@@ -306,6 +311,7 @@
       }
       els.cfgPort.value = cfg.port || 18899;
       els.cfgHdcPath.value = cfg.hdcPath || '';
+      if (els.cfgAdbPath) els.cfgAdbPath.value = cfg.adbPath || '';
       els.prefAutoCopyPhone.checked = !!cfg.autoCopyFromPhone;
       els.prefAutoSyncPC.checked = !!cfg.autoSyncPCClipboard;
       els.prefMinimizeTray.checked = !!cfg.minimizeToTray;
@@ -713,7 +719,8 @@
     if (!api()) return;
     const port = parseInt(els.cfgPort.value, 10) || 18899;
     const hdcPath = els.cfgHdcPath.value.trim();
-    let updated = await api().UpdateConfig(port, hdcPath);
+    const adbPath = els.cfgAdbPath ? els.cfgAdbPath.value.trim() : '';
+    let updated = await api().UpdateConfig(port, hdcPath, adbPath);
     updated = await api().UpdatePreferences(
       els.prefAutoCopyPhone.checked,
       els.prefAutoSyncPC.checked,

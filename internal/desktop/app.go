@@ -89,7 +89,7 @@ func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, tr
 	}
 	app.storeMgr = st
 
-	app.hdcMgr = hdc.NewManager(app.cfg.Port, app.cfg.HDCPath, func(st hdc.Status) {
+	app.hdcMgr = hdc.NewDualManager(app.cfg.Port, app.cfg.HDCPath, app.cfg.ADBPath, func(st hdc.Status) {
 		app.handleUSBChange(st)
 	})
 	app.srv = server.New(app.cfg.Port, app.cfg.ChunkSizeMB, app.storeMgr, app.hdcMgr, mobileFS)
@@ -565,12 +565,13 @@ func (a *App) ChooseReceiveDir() (string, error) {
 	return dir, nil
 }
 
-// UpdateConfig persists port and custom hdc.exe path settings.
-func (a *App) UpdateConfig(port int, hdcPath string) (config.Config, error) {
+// UpdateConfig persists port and custom hdc.exe / adb.exe path settings.
+func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, error) {
 	a.mu.Lock()
 	next := a.cfg
 	next.Port = port
 	next.HDCPath = hdcPath
+	next.ADBPath = adbPath
 	next = next.Normalize()
 	a.cfg = next
 	cfgPath := a.cfgPath
@@ -581,7 +582,7 @@ func (a *App) UpdateConfig(port int, hdcPath string) (config.Config, error) {
 			return next, err
 		}
 	}
-	a.hdcMgr.SetHDCPath(next.HDCPath)
+	a.hdcMgr.SetToolPaths(next.HDCPath, next.ADBPath)
 	return next, nil
 }
 
@@ -661,10 +662,14 @@ func (a *App) handleUSBChange(st hdc.Status) {
 		tip := "USB 快传 · 等待手机 USB 连接"
 		switch st.State {
 		case hdc.StateConnected:
+			eng := strings.ToUpper(st.Engine)
+			if eng == "" {
+				eng = "USB"
+			}
 			if st.OSVersion != "" {
-				tip = "USB 快传 · 已连接 (" + st.OSVersion + ")"
+				tip = fmt.Sprintf("USB 快传 · 已连接 [%s] %s", eng, st.OSVersion)
 			} else {
-				tip = "USB 快传 · USB 隧道已连接"
+				tip = fmt.Sprintf("USB 快传 · %s 隧道已连接", eng)
 			}
 		case hdc.StateUnauthorized:
 			tip = "USB 快传 · 请在手机上允许 USB 调试"

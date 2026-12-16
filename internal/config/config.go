@@ -20,6 +20,7 @@ type Config struct {
 	Port                int    `json:"port"`
 	ReceiveDir          string `json:"receiveDir"`
 	HDCPath             string `json:"hdcPath"`
+	ADBPath             string `json:"adbPath"`
 	ChunkSizeMB         int    `json:"chunkSizeMB"`
 	AutoCopyFromPhone   bool   `json:"autoCopyFromPhone"`
 	AutoSyncPCClipboard bool   `json:"autoSyncPCClipboard"`
@@ -71,6 +72,7 @@ func (c Config) Normalize() Config {
 		c.ReceiveDir = defaultReceiveDir()
 	}
 	c.HDCPath = strings.TrimSpace(c.HDCPath)
+	c.ADBPath = strings.TrimSpace(c.ADBPath)
 	if c.ChunkSizeMB < 1 || c.ChunkSizeMB > 16 {
 		c.ChunkSizeMB = DefaultChunkSizeMB
 	}
