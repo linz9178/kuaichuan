@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/linz9178/kuaichuan/internal/config"
 	"github.com/linz9178/kuaichuan/internal/hdc"
 	"github.com/linz9178/kuaichuan/internal/store"
 )
@@ -194,7 +195,7 @@ func (s *Server) currentUSB() hdc.Status {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
-		"version": "1.0.0",
+		"version": config.AppVersion,
 		"usb":     s.currentUSB(),
 	})
 }

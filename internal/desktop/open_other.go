@@ -11,3 +11,11 @@ func openFolderInExplorer(dir string) error {
 func revealFileInExplorer(path string) error {
 	return exec.Command("xdg-open", path).Start()
 }
+
+func openFileWithDefaultApp(path string) error {
+	return exec.Command("xdg-open", path).Start()
+}
+
+func openExternalURL(rawURL string) error {
+	return exec.Command("xdg-open", rawURL).Start()
+}

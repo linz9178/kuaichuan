@@ -31,6 +31,9 @@
     usbSub: document.getElementById('usbSub'),
     phoneUrlText: document.getElementById('phoneUrlText'),
     guideUrl: document.getElementById('guideUrl'),
+    guideQrImg: document.getElementById('guideQrImg'),
+    guideQrUrl: document.getElementById('guideQrUrl'),
+    appVersionTag: document.getElementById('appVersionTag'),
     copyUrlBtn: document.getElementById('copyUrlBtn'),
     reconnectBtn: document.getElementById('reconnectBtn'),
     autoClipSwitch: document.getElementById('autoClipSwitch'),
@@ -102,6 +105,34 @@
     return new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
+  function formatETA(remainingBytes, speedBps) {
+    if (!remainingBytes || remainingBytes <= 0 || !speedBps || speedBps <= 1024) return '';
+    const sec = Math.max(1, Math.round(remainingBytes / speedBps));
+    if (sec < 60) return ` · 约 ${sec} 秒`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return ` · 约 ${m} 分 ${s} 秒`;
+  }
+
+  function extractFirstURL(text) {
+    if (!text) return '';
+    const m = String(text).match(/https?:\/\/[^\s<>"'()]+/i);
+    return m ? m[0].replace(/[.,;:!?。，；：！？]+$/, '') : '';
+  }
+
+  function getFileBadge(name) {
+    const raw = String(name || '');
+    const dot = raw.lastIndexOf('.');
+    if (dot <= 0 || dot === raw.length - 1) return null;
+    const ext = raw.slice(dot + 1).toLowerCase();
+    const label = ext.length > 4 ? ext.slice(0, 4).toUpperCase() : ext.toUpperCase();
+    let tone = 'neutral';
+    if (['pdf', 'doc', 'docx', 'ppt', 'pptx', 'pages', 'key', 'md'].includes(ext)) tone = 'doc';
+    else if (['xls', 'xlsx', 'csv', 'numbers', 'mp3', 'wav', 'flac', 'm4a', 'aac'].includes(ext)) tone = 'sage';
+    else if (['zip', 'rar', '7z', 'tar', 'gz', 'mp4', 'mov', 'mkv', 'avi', 'webm', 'apk', 'hap'].includes(ext)) tone = 'warm';
+    return { label, tone };
+  }
+
   function escapeHtml(str) {
     return String(str || '')
       .replace(/&/g, '&amp;')
@@ -138,6 +169,7 @@
     if (usb.phoneUrl) {
       els.phoneUrlText.textContent = usb.phoneUrl.replace(/^https?:\/\//, '');
       els.guideUrl.textContent = usb.phoneUrl;
+      if (els.guideQrUrl) els.guideQrUrl.textContent = usb.phoneUrl;
     }
   }
 
@@ -152,6 +184,7 @@
     els.uploadsStack.innerHTML = active.map((u) => {
       const pct = u.totalBytes > 0 ? Math.min(100, Math.round((u.receivedBytes / u.totalBytes) * 100)) : 0;
       const speed = u.speedBps > 0 ? `${(u.speedBps / 1048576).toFixed(2)} MB/s` : '--';
+      const eta = formatETA(u.totalBytes - u.receivedBytes, u.speedBps);
       return `
         <div class="upload-card">
           <div class="upload-top">
@@ -159,7 +192,7 @@
             <span class="mono">${pct}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <div class="upload-sub mono">${formatSize(u.receivedBytes)} / ${formatSize(u.totalBytes)} · ${speed}</div>
+          <div class="upload-sub mono">${formatSize(u.receivedBytes)} / ${formatSize(u.totalBytes)} · ${speed}${eta}</div>
         </div>
       `;
     }).join('');
@@ -204,10 +237,15 @@
       const pickedBadge = isPC && it.picked ? '<span class="picked-pill">手机已取</span>' : '';
 
       let iconHtml = `<div class="item-icon">${ICONS.file}</div>`;
-      if (it.kind === 'folder') iconHtml = `<div class="item-icon">${ICONS.folder}</div>`;
+      if (it.kind === 'folder') iconHtml = `<div class="item-icon tone-warm">${ICONS.folder}</div>`;
       else if (it.kind === 'text') iconHtml = `<div class="item-icon">${ICONS.text}</div>`;
       else if (it.kind === 'image') {
         iconHtml = `<img class="item-thumb" src="/media/${encodeURIComponent(it.id)}" data-preview="${encodeURIComponent(it.id)}" alt="图片" />`;
+      } else {
+        const badge = getFileBadge(it.name);
+        if (badge) {
+          iconHtml = `<div class="item-icon ext-badge tone-${badge.tone}"><span class="mono">${escapeHtml(badge.label)}</span></div>`;
+        }
       }
 
       let metaExtra = formatSize(it.size);
@@ -218,14 +256,23 @@
         ? `<div class="item-text-box">${escapeHtml(it.text)}</div>`
         : '';
 
+      const firstURL = it.kind === 'text' ? extractFirstURL(it.text) : '';
       const btns = [];
       if (it.kind === 'text' || it.localPath) {
         btns.push(`<button class="action-chip copy" data-copy-item="${encodeURIComponent(it.id)}">复制</button>`);
       }
+      if (firstURL) {
+        btns.push(`<button class="action-chip" data-open-url="${encodeURIComponent(firstURL)}">打开链接</button>`);
+      }
       if (it.kind !== 'text' && it.localPath) {
+        btns.push(`<button class="action-chip" data-open-id="${encodeURIComponent(it.id)}">打开</button>`);
         btns.push(`<button class="action-chip" data-reveal-id="${encodeURIComponent(it.id)}">位置</button>`);
       }
       btns.push(`<button class="action-chip del" data-del-id="${encodeURIComponent(it.id)}">移除</button>`);
+
+      const nameAttr = (it.kind !== 'text' && it.localPath)
+        ? `class="item-name clickable" data-open-id="${encodeURIComponent(it.id)}" title="点击打开：${escapeHtml(it.localPath)}"`
+        : `class="item-name" title="${escapeHtml(it.localPath || it.name)}"`;
 
       return `
         <div class="item-card">
@@ -233,7 +280,7 @@
             <div class="item-main">
               ${iconHtml}
               <div class="item-info">
-                <div class="item-name" title="${escapeHtml(it.localPath || it.name)}">${escapeHtml(it.name)}</div>
+                <div ${nameAttr}>${escapeHtml(it.name)}</div>
                 <div class="item-meta">
                   ${dirBadge}
                   ${pickedBadge}
@@ -278,6 +325,9 @@
     if (snap.serverError) {
       els.serverErrorBanner.hidden = false;
       els.serverErrorBanner.textContent = `本地端口启动失败：${snap.serverError}（可在设置中更换端口并重启）`;
+    }
+    if (snap.version && els.appVersionTag) {
+      els.appVersionTag.textContent = 'v' + snap.version;
     }
     applyMiniMode(snap.miniMode);
     renderUSB(snap.usb);
@@ -368,10 +418,25 @@
     const closeId = ev.target.closest('[data-close]')?.dataset.close;
     if (closeId) {
       document.getElementById(closeId).hidden = true;
+      return;
+    }
+    if (ev.target && ev.target.classList && ev.target.classList.contains('modal-backdrop')) {
+      ev.target.hidden = true;
+    }
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      els.guideModal.hidden = true;
+      els.settingsModal.hidden = true;
+      els.previewModal.hidden = true;
     }
   });
 
   els.guideBtn.addEventListener('click', () => {
+    if (els.guideQrImg) {
+      els.guideQrImg.src = '/qr.png?t=' + Date.now();
+    }
     els.guideModal.hidden = false;
   });
 
@@ -536,6 +601,26 @@
         showToast(msg || '已复制到电脑剪贴板');
       } catch (e) {
         showToast('复制失败：' + e);
+      }
+      return;
+    }
+    const openUrlBtn = ev.target.closest('[data-open-url]');
+    if (openUrlBtn) {
+      const targetUrl = decodeURIComponent(openUrlBtn.dataset.openUrl);
+      try {
+        await api().OpenURL(targetUrl);
+      } catch (e) {
+        showToast('打开链接失败：' + e);
+      }
+      return;
+    }
+    const openBtn = ev.target.closest('[data-open-id]');
+    if (openBtn) {
+      const id = decodeURIComponent(openBtn.dataset.openId);
+      try {
+        await api().OpenItem(id);
+      } catch (e) {
+        showToast('打开文件失败：' + e);
       }
       return;
     }

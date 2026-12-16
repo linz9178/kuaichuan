@@ -268,6 +268,24 @@ func (t *Tray) ShowBalloon(title, message string) {
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
 
+// SetTooltip updates the Windows system tray hover tooltip text dynamically.
+func (t *Tray) SetTooltip(tooltip string) {
+	t.mu.Lock()
+	hwnd := t.hwnd
+	closed := t.closed
+	t.mu.Unlock()
+	if hwnd == 0 || closed {
+		return
+	}
+	var nid notifyIconDataW
+	nid.cbSize = uint32(unsafe.Sizeof(nid))
+	nid.hWnd = hwnd
+	nid.uID = 1
+	nid.uFlags = nifTip
+	copyUTF16(nid.szTip[:], tooltip)
+	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+}
+
 // Close removes the tray icon and exits the hidden message loop.
 func (t *Tray) Close() {
 	t.mu.Lock()

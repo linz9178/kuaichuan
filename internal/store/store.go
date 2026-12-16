@@ -148,6 +148,7 @@ func NewStore(receiveDir string, onEvent func(Event)) (*Store, error) {
 		onEvent:    onEvent,
 	}
 	s.loadItems()
+	cleanStaleTempFiles(receiveDir, 7*24*time.Hour)
 	return s, nil
 }
 
@@ -187,6 +188,7 @@ func (s *Store) SetReceiveDir(dir string) error {
 	s.receiveDir = dir
 	s.saveItemsLocked()
 	s.mu.Unlock()
+	cleanStaleTempFiles(dir, 7*24*time.Hour)
 	return nil
 }
 
@@ -346,7 +348,7 @@ func (s *Store) AddLocalPath(path, direction string) (Item, error) {
 			LocalPath: absPath,
 			CreatedAt: time.Now(),
 		}
-		s.prependItem(it)
+		s.replaceOrPrependLocalPath(it)
 		return it, nil
 	}
 
@@ -365,7 +367,7 @@ func (s *Store) AddLocalPath(path, direction string) (Item, error) {
 		LocalPath: absPath,
 		CreatedAt: time.Now(),
 	}
-	s.prependItem(it)
+	s.replaceOrPrependLocalPath(it)
 	return it, nil
 }
 
@@ -746,6 +748,56 @@ func (s *Store) CancelUpload(uploadID string) error {
 
 	s.emit(Event{Type: "upload_progress", Upload: &prog})
 	return nil
+}
+
+func (s *Store) replaceOrPrependLocalPath(it Item) {
+	var removedIDs []string
+	s.mu.Lock()
+	if it.Direction == DirPCToPhone && it.LocalPath != "" {
+		cleanTarget := filepath.Clean(it.LocalPath)
+		kept := s.items[:0]
+		for _, existing := range s.items {
+			if existing.Direction == DirPCToPhone && existing.LocalPath != "" &&
+				strings.EqualFold(filepath.Clean(existing.LocalPath), cleanTarget) {
+				removedIDs = append(removedIDs, existing.ID)
+				continue
+			}
+			kept = append(kept, existing)
+		}
+		s.items = kept
+	}
+	s.items = append([]Item{it}, s.items...)
+	if len(s.items) > maxItemsKept {
+		s.items = s.items[:maxItemsKept]
+	}
+	s.saveItemsLocked()
+	s.mu.Unlock()
+
+	for _, oldID := range removedIDs {
+		s.emit(Event{Type: "item_deleted", ItemID: oldID})
+	}
+	s.emit(Event{Type: "item_added", Item: &it})
+}
+
+func cleanStaleTempFiles(receiveDir string, maxAge time.Duration) {
+	tmpDir := filepath.Join(receiveDir, ".kuaichuan_tmp")
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(tmpDir, entry.Name()))
+		}
+	}
 }
 
 func (s *Store) prependItem(it Item) {

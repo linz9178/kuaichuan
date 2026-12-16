@@ -676,6 +676,27 @@ html, body {
   height: 18px;
 }
 
+.item-icon.ext-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.item-icon.tone-doc {
+  background: var(--accent-soft);
+  color: #a14d31;
+}
+
+.item-icon.tone-sage {
+  background: var(--sage-soft);
+  color: var(--sage);
+}
+
+.item-icon.tone-warm {
+  background: var(--ochre-soft);
+  color: var(--ochre);
+}
+
 .item-thumb {
   width: 48px;
   height: 48px;
@@ -699,6 +720,15 @@ html, body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.item-name.clickable {
+  cursor: pointer;
+  transition: color 0.12s;
+}
+
+.item-name.clickable:hover {
+  color: var(--accent);
 }
 
 .item-meta {
@@ -1009,7 +1039,8 @@ body.mini-mode .item-card {
   padding: var(--s-3);
 }
 
-body.mini-mode .action-chip[data-reveal-id] {
+body.mini-mode .action-chip[data-reveal-id],
+body.mini-mode .action-chip[data-open-id] {
   display: none;
 }
 
@@ -1104,6 +1135,52 @@ body.mini-mode .action-chip[data-reveal-id] {
 .modal-body {
   padding: var(--s-4) var(--s-5);
   overflow-y: auto;
+}
+
+.guide-qr-card {
+  display: flex;
+  align-items: center;
+  gap: var(--s-4);
+  padding: var(--s-3);
+  margin-bottom: var(--s-4);
+  border-radius: var(--r-md);
+  background: var(--bg-card);
+  border: 1px solid var(--hairline);
+}
+
+.guide-qr-img {
+  width: 104px;
+  height: 104px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline);
+  background: var(--bg-parchment);
+  flex-shrink: 0;
+}
+
+.guide-qr-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.guide-qr-title {
+  font-family: var(--font-serif);
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.guide-qr-desc {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.guide-qr-url {
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .guide-body ol {
@@ -1212,6 +1289,17 @@ body.mini-mode .action-chip[data-reveal-id] {
 
 .modal-foot.space-between {
   justify-content: space-between;
+}
+
+.foot-left {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+}
+
+.version-tag {
+  font-size: 11.5px;
+  color: var(--ink-muted);
 }
 
 .foot-right {

@@ -16,4 +16,5 @@ type Tray struct{}
 
 func NewTray(_ []byte, _ string, _ TrayCallbacks) *Tray { return &Tray{} }
 func (t *Tray) ShowBalloon(_, _ string)                 {}
+func (t *Tray) SetTooltip(_ string)                     {}
 func (t *Tray) Close()                                  {}

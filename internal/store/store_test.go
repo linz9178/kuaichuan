@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestSanitizeFilename(t *testing.T) {
@@ -244,5 +245,64 @@ func TestMarkPickedAndStreamBatchZip(t *testing.T) {
 	updatedText, ok := st.MarkPicked(itText.ID)
 	if !ok || !updatedText.Picked || updatedText.PickedAt == nil {
 		t.Fatalf("expected text item marked picked, got %+v ok=%v", updatedText, ok)
+	}
+}
+
+func TestDeduplicateLocalPathAndCleanStaleTemp(t *testing.T) {
+	recvDir := t.TempDir()
+	tmpDir := filepath.Join(recvDir, ".kuaichuan_tmp")
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	staleFile := filepath.Join(tmpDir, "old.part")
+	freshFile := filepath.Join(tmpDir, "fresh.part")
+	if err := os.WriteFile(staleFile, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(freshFile, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	if err := os.Chtimes(staleFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale partial file to be cleaned on startup, err=%v", err)
+	}
+	if _, err := os.Stat(freshFile); err != nil {
+		t.Fatalf("expected fresh partial file to remain for resume, err=%v", err)
+	}
+
+	doc := filepath.Join(t.TempDir(), "姓名-学号.docx")
+	if err := os.WriteFile(doc, []byte("v1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	it1, err := st.AddLocalPath(doc, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.MarkPicked(it1.ID)
+
+	// Re-dropping the same file after editing should replace the old card, reset Picked, and refresh Size.
+	if err := os.WriteFile(doc, []byte("v2-updated-content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	it2, err := st.AddLocalPath(doc, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := st.Items()
+	if len(items) != 1 {
+		t.Fatalf("expected deduplicated 1 item, got %d", len(items))
+	}
+	if items[0].ID != it2.ID || items[0].Picked || items[0].Size != int64(len("v2-updated-content")) {
+		t.Fatalf("unexpected refreshed item: %+v", items[0])
 	}
 }

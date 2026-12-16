@@ -5,8 +5,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image/color"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/linz9178/kuaichuan/internal/hdc"
 	"github.com/linz9178/kuaichuan/internal/server"
 	"github.com/linz9178/kuaichuan/internal/store"
+	qrcode "github.com/skip2/go-qrcode"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
@@ -29,6 +32,7 @@ type SystemIntegrations struct {
 
 // StateSnapshot holds the full state loaded by the desktop WebView on startup.
 type StateSnapshot struct {
+	Version      string                 `json:"version"`
 	USB          hdc.Status             `json:"usb"`
 	Items        []store.Item           `json:"items"`
 	Uploads      []store.UploadProgress `json:"uploads"`
@@ -282,6 +286,28 @@ func (a *App) MediaHandler() http.Handler {
 			_, _ = w.Write(a.trayIconPNG)
 			return
 		}
+		if r.URL.Path == "/qr.png" {
+			a.mu.RLock()
+			port := a.cfg.Port
+			a.mu.RUnlock()
+			phoneURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+			qr, err := qrcode.New(phoneURL, qrcode.Medium)
+			if err != nil {
+				http.Error(w, "qr error", http.StatusInternalServerError)
+				return
+			}
+			qr.BackgroundColor = color.RGBA{R: 250, G: 249, B: 245, A: 255}
+			qr.ForegroundColor = color.RGBA{R: 31, G: 30, B: 29, A: 255}
+			pngBytes, err := qr.PNG(240)
+			if err != nil {
+				http.Error(w, "qr encode error", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Cache-Control", "no-store")
+			_, _ = w.Write(pngBytes)
+			return
+		}
 		if fontSrv != nil && strings.HasPrefix(r.URL.Path, "/fonts/") {
 			w.Header().Set("Cache-Control", "public, max-age=604800")
 			fontSrv.ServeHTTP(w, r)
@@ -323,6 +349,7 @@ func (a *App) GetState() StateSnapshot {
 	mini := a.miniMode
 	a.mu.RUnlock()
 	return StateSnapshot{
+		Version:  config.AppVersion,
 		USB:      a.hdcMgr.Status(),
 		Items:    a.storeMgr.Items(),
 		Uploads:  a.storeMgr.Uploads(),
@@ -485,6 +512,24 @@ func (a *App) RevealItem(id string) error {
 	return revealFileInExplorer(it.LocalPath)
 }
 
+// OpenItem opens a file or folder directly using its default Windows application.
+func (a *App) OpenItem(id string) error {
+	it, ok := a.storeMgr.GetItem(id)
+	if !ok || it.LocalPath == "" {
+		return errors.New("未找到本地文件路径")
+	}
+	return openFileWithDefaultApp(it.LocalPath)
+}
+
+// OpenURL opens a validated http/https URL in the user's default browser.
+func (a *App) OpenURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("仅支持打开 http 或 https 链接")
+	}
+	return openExternalURL(u.String())
+}
+
 // ReconnectUSB triggers an immediate USB & rport health check.
 func (a *App) ReconnectUSB() bool {
 	a.hdcMgr.Reconnect()
@@ -612,6 +657,22 @@ func (a *App) applyClipboardPayload(p clipboard.Payload) (string, error) {
 }
 
 func (a *App) handleUSBChange(st hdc.Status) {
+	if a.tray != nil {
+		tip := "USB 快传 · 等待手机 USB 连接"
+		switch st.State {
+		case hdc.StateConnected:
+			if st.OSVersion != "" {
+				tip = "USB 快传 · 已连接 (" + st.OSVersion + ")"
+			} else {
+				tip = "USB 快传 · USB 隧道已连接"
+			}
+		case hdc.StateUnauthorized:
+			tip = "USB 快传 · 请在手机上允许 USB 调试"
+		case hdc.StateConnecting:
+			tip = "USB 快传 · 正在建立 USB 隧道"
+		}
+		a.tray.SetTooltip(tip)
+	}
 	a.emitDesktop(DesktopEvent{Type: "usb_status", USB: &st})
 	if a.srv != nil {
 		a.srv.BroadcastEvent("usb_status", st)

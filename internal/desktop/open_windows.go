@@ -86,3 +86,18 @@ func revealFileInExplorer(path string) error {
 	}
 	return cmd.Start()
 }
+
+func openFileWithDefaultApp(path string) error {
+	clean := filepath.Clean(path)
+	if clean == "" || clean == "." {
+		return errors.New("文件路径无效")
+	}
+	if _, err := os.Stat(clean); err != nil {
+		return errors.New("本地文件不存在，可能已被移动或删除")
+	}
+	return shellExecuteOpen("open", clean, "")
+}
+
+func openExternalURL(rawURL string) error {
+	return shellExecuteOpen("open", rawURL, "")
+}

@@ -167,6 +167,14 @@
         </button>
       </div>
       <div class="modal-body guide-body">
+        <div class="guide-qr-card">
+          <img class="guide-qr-img" id="guideQrImg" src="/qr.png" alt="手机扫码打开地址" />
+          <div class="guide-qr-info">
+            <div class="guide-qr-title">手机扫码直达</div>
+            <div class="guide-qr-desc">插上数据线且状态为「已连接」后，用华为相机或浏览器扫一扫即可直接打开，免手动输入地址。</div>
+            <code class="mono guide-qr-url" id="guideQrUrl">http://127.0.0.1:18899</code>
+          </div>
+        </div>
         <ol>
           <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于本机</code> 连点 7 次 HarmonyOS 版本；再到 <code>系统和更新 → 开发人员选项</code> 打开 <strong>USB 调试</strong>，插线时勾选「始终允许」。</li>
           <li><strong>插线自动打通</strong>：电脑端常驻托盘运行，插上 Pura 90 Pro 后左侧卡片显示「已连接」即代表纯 USB 隧道就绪。</li>
@@ -280,7 +288,10 @@
         </div>
       </div>
       <div class="modal-foot space-between">
-        <button class="ghost-btn danger" id="quitAppBtn">完全退出程序</button>
+        <div class="foot-left">
+          <button class="ghost-btn danger" id="quitAppBtn">完全退出程序</button>
+          <span class="version-tag mono" id="appVersionTag">v1.2.0</span>
+        </div>
         <div class="foot-right">
           <button class="btn" data-close="settingsModal">取消</button>
           <button class="btn primary" id="saveSettingsBtn">保存设置</button>

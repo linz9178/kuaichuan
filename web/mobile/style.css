@@ -331,6 +331,27 @@ body {
   height: 18px;
 }
 
+.item-icon.ext-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.item-icon.tone-doc {
+  background: var(--accent-soft);
+  color: #a14d31;
+}
+
+.item-icon.tone-sage {
+  background: var(--sage-soft);
+  color: var(--sage);
+}
+
+.item-icon.tone-warm {
+  background: var(--ochre-soft);
+  color: var(--ochre);
+}
+
 .item-thumb {
   width: 46px;
   height: 46px;
@@ -407,11 +428,29 @@ body {
   gap: var(--s-2);
 }
 
+.btn-del-sm {
+  height: 32px;
+  margin-right: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--ink-muted);
+  border: none;
+  border-radius: var(--r-sm);
+  padding: 0 var(--s-2);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
 .btn-secondary-sm {
   height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  text-decoration: none;
   background: var(--bg-parchment);
   color: var(--ink-primary);
   border: 1px solid var(--hairline-strong);

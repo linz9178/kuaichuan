@@ -11,6 +11,9 @@
     filter: 'all',
     chunkSize: 4 * 1024 * 1024,
     uploads: new Map(),
+    uploadQueue: [],
+    activeUploadCount: 0,
+    maxConcurrentFiles: 2,
     ws: null,
   };
 
@@ -71,6 +74,34 @@
   function formatTime(iso) {
     if (!iso) return '';
     return new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+
+  function formatETA(remainingBytes, speedBps) {
+    if (!remainingBytes || remainingBytes <= 0 || !speedBps || speedBps <= 1024) return '';
+    const sec = Math.max(1, Math.round(remainingBytes / speedBps));
+    if (sec < 60) return ` · 约 ${sec} 秒`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return ` · 约 ${m} 分 ${s} 秒`;
+  }
+
+  function extractFirstURL(text) {
+    if (!text) return '';
+    const m = String(text).match(/https?:\/\/[^\s<>"'()]+/i);
+    return m ? m[0].replace(/[.,;:!?。，；：！？]+$/, '') : '';
+  }
+
+  function getFileBadge(name) {
+    const raw = String(name || '');
+    const dot = raw.lastIndexOf('.');
+    if (dot <= 0 || dot === raw.length - 1) return null;
+    const ext = raw.slice(dot + 1).toLowerCase();
+    const label = ext.length > 4 ? ext.slice(0, 4).toUpperCase() : ext.toUpperCase();
+    let tone = 'neutral';
+    if (['pdf', 'doc', 'docx', 'ppt', 'pptx', 'pages', 'key', 'md'].includes(ext)) tone = 'doc';
+    else if (['xls', 'xlsx', 'csv', 'numbers', 'mp3', 'wav', 'flac', 'm4a', 'aac'].includes(ext)) tone = 'sage';
+    else if (['zip', 'rar', '7z', 'tar', 'gz', 'mp4', 'mov', 'mkv', 'avi', 'webm', 'apk', 'hap'].includes(ext)) tone = 'warm';
+    return { label, tone };
   }
 
   function escapeHtml(str) {
@@ -219,10 +250,15 @@
       const pickedPill = isPC && it.picked ? '<span class="picked-pill">已取</span>' : '';
 
       let thumbOrIcon = `<div class="item-icon">${ICONS.file}</div>`;
-      if (it.kind === 'folder') thumbOrIcon = `<div class="item-icon">${ICONS.folder}</div>`;
+      if (it.kind === 'folder') thumbOrIcon = `<div class="item-icon tone-warm">${ICONS.folder}</div>`;
       else if (it.kind === 'text') thumbOrIcon = `<div class="item-icon">${ICONS.text}</div>`;
       else if (it.kind === 'image') {
         thumbOrIcon = `<img class="item-thumb" src="/api/v1/items/${encodeURIComponent(it.id)}/preview" loading="lazy" data-preview="${encodeURIComponent(it.id)}" alt="图片" />`;
+      } else {
+        const badge = getFileBadge(it.name);
+        if (badge) {
+          thumbOrIcon = `<div class="item-icon ext-badge tone-${badge.tone}"><span class="mono">${escapeHtml(badge.label)}</span></div>`;
+        }
       }
 
       let metaExtra = formatSize(it.size);
@@ -230,19 +266,25 @@
       else if (it.kind === 'text') metaExtra = `${it.size} 字符`;
 
       const bodyHtml = it.kind === 'text' ? `<div class="item-text-box">${escapeHtml(it.text)}</div>` : '';
+      const firstURL = it.kind === 'text' ? extractFirstURL(it.text) : '';
+      const delBtn = `<button class="btn-del-sm" data-del-id="${encodeURIComponent(it.id)}" type="button">移除</button>`;
 
       let actionHtml = '';
       if (it.kind === 'text') {
-        actionHtml = `<button class="btn-primary-sm" data-copy-id="${encodeURIComponent(it.id)}" type="button">一键复制</button>`;
+        const linkBtn = firstURL
+          ? `<a class="btn-secondary-sm" href="${escapeHtml(firstURL)}" target="_blank" rel="noopener noreferrer">打开链接</a>`
+          : '';
+        actionHtml = `${delBtn}${linkBtn}<button class="btn-primary-sm" data-copy-id="${encodeURIComponent(it.id)}" type="button">一键复制</button>`;
       } else if (it.kind === 'folder') {
-        actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}.zip">打包保存 (.zip)</a>`;
+        actionHtml = `${delBtn}<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}.zip">打包保存 (.zip)</a>`;
       } else if (it.kind === 'image') {
         actionHtml = `
+          ${delBtn}
           <button class="btn-secondary-sm" data-copy-img="${encodeURIComponent(it.id)}" type="button">复制图片</button>
           <a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}">保存原图</a>
         `;
       } else {
-        actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}">保存到本地</a>`;
+        actionHtml = `${delBtn}<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}">保存到本地</a>`;
       }
 
       return `
@@ -321,6 +363,18 @@
     if (copyImgBtn) {
       const id = decodeURIComponent(copyImgBtn.dataset.copyImg);
       await copyImageById(id);
+      return;
+    }
+    const delBtn = ev.target.closest('[data-del-id]');
+    if (delBtn) {
+      const id = decodeURIComponent(delBtn.dataset.delId);
+      try {
+        await fetch(`/api/v1/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        state.items = state.items.filter((x) => x.id !== id);
+        renderItems();
+      } catch (e) {
+        showToast('移除失败，请检查 USB 连接');
+      }
       return;
     }
     const img = ev.target.closest('[data-preview]');
@@ -426,28 +480,45 @@
     els.uploadList.innerHTML = tasks.map((t) => {
       const pct = t.totalBytes > 0 ? Math.min(100, Math.round((t.receivedBytes / t.totalBytes) * 100)) : (t.status === 'completed' ? 100 : 0);
       const speed = t.speedBps > 0 ? `${(t.speedBps / 1048576).toFixed(2)} MB/s` : '--';
+      const eta = t.status === 'uploading' ? formatETA(t.totalBytes - t.receivedBytes, t.speedBps) : '';
       let ctrl = '';
-      if (t.status === 'uploading') {
+      let metaText = `${formatSize(t.receivedBytes)} / ${formatSize(t.totalBytes)} · ${speed}${eta}`;
+      if (t.status === 'queued') {
+        metaText = `${formatSize(t.totalBytes)} · 排队等待传输...`;
+        ctrl = `<button class="btn-mini" data-cancel="${t.key}" type="button">取消</button>`;
+      } else if (t.status === 'uploading') {
         ctrl = `<button class="btn-mini" data-cancel="${t.key}" type="button">取消</button>`;
       } else if (t.status === 'error') {
         ctrl = `<button class="btn-mini retry" data-retry="${t.key}" type="button">断点续传</button>`;
       } else if (t.status === 'completed') {
-        ctrl = '<span style="color:#2F6F5E;font-weight:600">已完成</span>';
+        ctrl = '<span style="color:#2F6F5E;font-weight:500">已完成</span>';
       }
       return `
         <div class="upload-item">
           <div class="upload-row">
             <span class="upload-name">${escapeHtml(t.file.name)}</span>
-            <span class="mono">${pct}%</span>
+            <span class="mono">${t.status === 'queued' ? '排队中' : pct + '%'}</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
           <div class="upload-meta">
-            <span class="mono">${formatSize(t.receivedBytes)} / ${formatSize(t.totalBytes)} · ${speed}</span>
+            <span class="mono">${metaText}</span>
             ${ctrl}
           </div>
         </div>
       `;
     }).join('');
+  }
+
+  function pumpUploadQueue() {
+    while (state.activeUploadCount < state.maxConcurrentFiles && state.uploadQueue.length > 0) {
+      const next = state.uploadQueue.shift();
+      if (!next || next.aborted || next.status !== 'queued') continue;
+      state.activeUploadCount++;
+      startChunkedUpload(next).finally(() => {
+        state.activeUploadCount = Math.max(0, state.activeUploadCount - 1);
+        pumpUploadQueue();
+      });
+    }
   }
 
   els.uploadList.addEventListener('click', (ev) => {
@@ -457,6 +528,7 @@
       if (task) {
         task.aborted = true;
         task.controller.abort();
+        state.uploadQueue = state.uploadQueue.filter((q) => q.key !== task.key);
         if (task.uploadId) {
           fetch(`/api/v1/uploads/${encodeURIComponent(task.uploadId)}`, { method: 'DELETE' }).catch(() => {});
         }
@@ -468,7 +540,13 @@
     const retryBtn = ev.target.closest('[data-retry]');
     if (retryBtn) {
       const task = state.uploads.get(retryBtn.dataset.retry);
-      if (task) startChunkedUpload(task);
+      if (task) {
+        task.status = 'queued';
+        task.aborted = false;
+        state.uploadQueue.push(task);
+        renderUploads();
+        pumpUploadQueue();
+      }
     }
   });
 
@@ -482,14 +560,15 @@
         totalBytes: file.size,
         receivedBytes: 0,
         speedBps: 0,
-        status: 'uploading',
+        status: 'queued',
         aborted: false,
         controller: new AbortController(),
       };
       state.uploads.set(key, task);
-      renderUploads();
-      startChunkedUpload(task);
+      state.uploadQueue.push(task);
     }
+    renderUploads();
+    pumpUploadQueue();
   }
 
   els.fileInput.addEventListener('change', (ev) => {
