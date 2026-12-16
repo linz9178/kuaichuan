@@ -411,9 +411,47 @@ func (a *App) PasteClipboardNow() (string, error) {
 // CopyText copies text to the Windows clipboard without triggering a clipboard echo back to the phone.
 func (a *App) CopyText(text string) error {
 	if a.clipWatcher != nil {
+		if err := a.clipWatcher.WriteText(text); err == nil {
+			return nil
+		}
 		a.clipWatcher.MarkSelfText(text)
 	}
 	return runtime.ClipboardSetText(a.ctx, text)
+}
+
+// CopyItem copies any relay item (text, image, file, or folder) directly onto the Windows clipboard so
+// the user can Ctrl+V straight into Explorer, WeChat, QQ, Word, WPS, or browsers.
+func (a *App) CopyItem(id string) (string, error) {
+	it, ok := a.storeMgr.GetItem(id)
+	if !ok {
+		return "", errors.New("记录不存在")
+	}
+	switch it.Kind {
+	case store.KindText:
+		if err := a.CopyText(it.Text); err != nil {
+			return "", err
+		}
+		return "已复制文字，可直接 Ctrl+V 粘贴", nil
+	case store.KindImage:
+		if it.LocalPath == "" {
+			return "", errors.New("未找到本地图片路径")
+		}
+		if err := a.clipWatcher.WriteImageFile(it.LocalPath); err != nil {
+			return "", err
+		}
+		return "已复制图片，可直接 Ctrl+V 粘贴到微信、文档或文件夹", nil
+	default:
+		if it.LocalPath == "" {
+			return "", errors.New("未找到本地文件路径")
+		}
+		if err := a.clipWatcher.WriteFiles([]string{it.LocalPath}); err != nil {
+			return "", err
+		}
+		if it.Kind == store.KindFolder {
+			return "已复制文件夹，可直接 Ctrl+V 粘贴", nil
+		}
+		return "已复制文件，可直接 Ctrl+V 粘贴到微信或文件夹", nil
+	}
 }
 
 // MarkItemPicked marks an item as picked up.
@@ -616,11 +654,15 @@ func (a *App) handleStoreEvent(evt store.Event) {
 		ctx := a.ctx
 		a.mu.RUnlock()
 
-		if evt.Item.Kind == store.KindText && cfg.AutoCopyFromPhone && ctx != nil {
+		if evt.Item.Kind == store.KindText && cfg.AutoCopyFromPhone {
 			if a.clipWatcher != nil {
-				a.clipWatcher.MarkSelfText(evt.Item.Text)
+				if err := a.clipWatcher.WriteText(evt.Item.Text); err != nil && ctx != nil {
+					a.clipWatcher.MarkSelfText(evt.Item.Text)
+					_ = runtime.ClipboardSetText(ctx, evt.Item.Text)
+				}
+			} else if ctx != nil {
+				_ = runtime.ClipboardSetText(ctx, evt.Item.Text)
 			}
-			_ = runtime.ClipboardSetText(ctx, evt.Item.Text)
 			if cfg.NotifyOnReceive {
 				a.notify("收到手机文字（已写入剪贴板）", evt.Item.Name)
 			}

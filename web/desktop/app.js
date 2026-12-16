@@ -59,6 +59,8 @@
     settingsModal: document.getElementById('settingsModal'),
     previewModal: document.getElementById('previewModal'),
     previewImg: document.getElementById('previewImg'),
+    previewCopyBtn: document.getElementById('previewCopyBtn'),
+    previewRevealBtn: document.getElementById('previewRevealBtn'),
     cfgRecvDir: document.getElementById('cfgRecvDir'),
     chooseRecvBtn: document.getElementById('chooseRecvBtn'),
     cfgPort: document.getElementById('cfgPort'),
@@ -217,9 +219,10 @@
         : '';
 
       const btns = [];
-      if (it.kind === 'text') {
-        btns.push(`<button class="action-chip" data-copy-id="${encodeURIComponent(it.id)}">复制</button>`);
-      } else if (it.localPath) {
+      if (it.kind === 'text' || it.localPath) {
+        btns.push(`<button class="action-chip copy" data-copy-item="${encodeURIComponent(it.id)}">复制</button>`);
+      }
+      if (it.kind !== 'text' && it.localPath) {
         btns.push(`<button class="action-chip" data-reveal-id="${encodeURIComponent(it.id)}">位置</button>`);
       }
       btns.push(`<button class="action-chip del" data-del-id="${encodeURIComponent(it.id)}">移除</button>`);
@@ -251,6 +254,9 @@
     if (cfg) {
       state.config = cfg;
       els.cfgRecvDir.value = cfg.receiveDir || '';
+      if (cfg.receiveDir) {
+        els.openDirBtn.title = '打开接收目录：' + cfg.receiveDir;
+      }
       els.cfgPort.value = cfg.port || 18899;
       els.cfgHdcPath.value = cfg.hdcPath || '';
       els.prefAutoCopyPhone.checked = !!cfg.autoCopyFromPhone;
@@ -282,7 +288,45 @@
     renderItems();
   }
 
+  function setupFileDrop() {
+    if (setupFileDrop._bound) return;
+
+    // Always block default dragenter for external files so WebView2 never navigates or opens its Download popup.
+    window.addEventListener('dragenter', (ev) => {
+      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files')) {
+        ev.preventDefault();
+      }
+    });
+
+    if (window.runtime && typeof window.runtime.OnFileDrop === 'function') {
+      setupFileDrop._bound = true;
+      window.runtime.OnFileDrop((x, y, paths) => {
+        const valid = (paths || []).filter(Boolean);
+        if (valid.length > 0) {
+          showToast(`已放入中转站（${valid.length} 项），手机可立即取用`);
+        }
+      }, true);
+      return;
+    }
+
+    // Fallback guard in case Wails runtime initializes slightly later.
+    if (!setupFileDrop._fallback) {
+      setupFileDrop._fallback = true;
+      window.addEventListener('dragover', (ev) => {
+        if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files')) {
+          ev.preventDefault();
+        }
+      });
+      window.addEventListener('drop', (ev) => {
+        if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files')) {
+          ev.preventDefault();
+        }
+      });
+    }
+  }
+
   function setupEvents() {
+    setupFileDrop();
     if (window.runtime && window.runtime.EventsOn) {
       window.runtime.EventsOn('kuaichuan:event', (evt) => {
         if (!evt) return;
@@ -377,7 +421,11 @@
 
   els.openDirBtn.addEventListener('click', async () => {
     if (!api()) return;
-    await api().OpenReceiveDir();
+    try {
+      await api().OpenReceiveDir();
+    } catch (e) {
+      showToast('打开接收目录失败：' + e);
+    }
   });
 
   els.pickFilesBtn.addEventListener('click', async () => {
@@ -428,13 +476,17 @@
   });
 
   document.addEventListener('paste', async (ev) => {
-    if (!api() || !ev.clipboardData) return;
-    const items = ev.clipboardData.items || [];
-    for (const clipItem of items) {
-      if (clipItem.type && clipItem.type.startsWith('image/')) {
+    if (!api()) return;
+    const isTypingInput = ev.target && (ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT');
+    const items = (ev.clipboardData && ev.clipboardData.items) ? Array.from(ev.clipboardData.items) : [];
+    const hasImage = items.some((it) => it.type && it.type.startsWith('image/'));
+    const hasPlainText = items.some((it) => it.kind === 'string' && it.type === 'text/plain');
+
+    if (hasImage) {
+      const clipItem = items.find((it) => it.type && it.type.startsWith('image/'));
+      const blob = clipItem && clipItem.getAsFile();
+      if (blob) {
         ev.preventDefault();
-        const blob = clipItem.getAsFile();
-        if (!blob) continue;
         const reader = new FileReader();
         reader.onload = async () => {
           await api().SendClipboardImage('clipboard.png', blob.type, String(reader.result));
@@ -442,6 +494,19 @@
         };
         reader.readAsDataURL(blob);
         return;
+      }
+    }
+
+    // Outside text inputs (or when pasting copied Explorer files without plain text), read native Windows clipboard.
+    if (!isTypingInput || !hasPlainText) {
+      ev.preventDefault();
+      try {
+        const msg = await api().PasteClipboardNow();
+        showToast(msg || '已放入中转篮子');
+      } catch (e) {
+        if (!isTypingInput) {
+          showToast(String(e));
+        }
       }
     }
   });
@@ -463,20 +528,25 @@
 
   els.itemList.addEventListener('click', async (ev) => {
     if (!api()) return;
-    const copyBtn = ev.target.closest('[data-copy-id]');
+    const copyBtn = ev.target.closest('[data-copy-item]');
     if (copyBtn) {
-      const id = decodeURIComponent(copyBtn.dataset.copyId);
-      const item = state.items.find((x) => x.id === id);
-      if (item && item.text) {
-        await api().CopyText(item.text);
-        showToast('已复制到电脑剪贴板');
+      const id = decodeURIComponent(copyBtn.dataset.copyItem);
+      try {
+        const msg = await api().CopyItem(id);
+        showToast(msg || '已复制到电脑剪贴板');
+      } catch (e) {
+        showToast('复制失败：' + e);
       }
       return;
     }
     const revealBtn = ev.target.closest('[data-reveal-id]');
     if (revealBtn) {
       const id = decodeURIComponent(revealBtn.dataset.revealId);
-      await api().RevealItem(id);
+      try {
+        await api().RevealItem(id);
+      } catch (e) {
+        showToast('打开位置失败：' + e);
+      }
       return;
     }
     const delBtn = ev.target.closest('[data-del-id]');
@@ -487,8 +557,31 @@
     }
     const img = ev.target.closest('[data-preview]');
     if (img) {
-      els.previewImg.src = `/media/${img.dataset.preview}`;
+      const id = decodeURIComponent(img.dataset.preview);
+      els.previewModal.dataset.itemId = id;
+      els.previewImg.src = `/media/${encodeURIComponent(id)}`;
       els.previewModal.hidden = false;
+    }
+  });
+
+  els.previewCopyBtn.addEventListener('click', async () => {
+    const id = els.previewModal.dataset.itemId;
+    if (!api() || !id) return;
+    try {
+      const msg = await api().CopyItem(id);
+      showToast(msg || '已复制图片');
+    } catch (e) {
+      showToast('复制失败：' + e);
+    }
+  });
+
+  els.previewRevealBtn.addEventListener('click', async () => {
+    const id = els.previewModal.dataset.itemId;
+    if (!api() || !id) return;
+    try {
+      await api().RevealItem(id);
+    } catch (e) {
+      showToast('打开位置失败：' + e);
     }
   });
 
@@ -548,7 +641,11 @@
   });
 
   setupEvents();
-  window.addEventListener('DOMContentLoaded', loadInitial);
+  window.addEventListener('DOMContentLoaded', () => {
+    setupFileDrop();
+    loadInitial();
+  });
+  window.addEventListener('load', setupFileDrop);
   if (document.readyState !== 'loading') {
     loadInitial();
   }

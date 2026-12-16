@@ -3,9 +3,11 @@ package clipboard
 import (
 	"bytes"
 	"encoding/binary"
+	"image"
 	"image/color"
 	"image/png"
 	"testing"
+	"unicode/utf16"
 )
 
 func buildTestDIB(width, height int, topDown bool, bitCount uint16, pixels []byte) []byte {
@@ -62,5 +64,70 @@ func TestDecodeDIB32ZeroAlphaOpaqueFallback(t *testing.T) {
 	}
 	if got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA); got != (color.NRGBA{R: 30, G: 20, B: 10, A: 255}) {
 		t.Fatalf("expected opaque fallback pixel, got %+v", got)
+	}
+}
+
+func TestEncodeImageToDIBRoundTripOddWidth(t *testing.T) {
+	// 5x3 image exercises 4-byte row padding (5*3 = 15 -> stride 16) and alpha compositing onto white.
+	src := image.NewNRGBA(image.Rect(0, 0, 5, 3))
+	src.SetNRGBA(0, 0, color.NRGBA{R: 217, G: 119, B: 87, A: 255}) // Anthropic terracotta
+	src.SetNRGBA(4, 2, color.NRGBA{R: 47, G: 111, B: 94, A: 255})  // Sage
+	src.SetNRGBA(2, 1, color.NRGBA{R: 0, G: 0, B: 0, A: 0})        // Transparent -> blends onto white
+
+	dib, err := EncodeImageToDIB(src)
+	if err != nil {
+		t.Fatalf("EncodeImageToDIB failed: %v", err)
+	}
+	pngBytes, err := DecodeDIBToPNG(dib)
+	if err != nil {
+		t.Fatalf("DecodeDIBToPNG round-trip failed: %v", err)
+	}
+	gotImg, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("png.Decode failed: %v", err)
+	}
+	if got := color.NRGBAModel.Convert(gotImg.At(0, 0)).(color.NRGBA); got != (color.NRGBA{R: 217, G: 119, B: 87, A: 255}) {
+		t.Fatalf("top-left terracotta mismatch: %+v", got)
+	}
+	if got := color.NRGBAModel.Convert(gotImg.At(4, 2)).(color.NRGBA); got != (color.NRGBA{R: 47, G: 111, B: 94, A: 255}) {
+		t.Fatalf("bottom-right sage mismatch: %+v", got)
+	}
+	if got := color.NRGBAModel.Convert(gotImg.At(2, 1)).(color.NRGBA); got != (color.NRGBA{R: 255, G: 255, B: 255, A: 255}) {
+		t.Fatalf("transparent pixel should composite onto white, got %+v", got)
+	}
+}
+
+func TestBuildDropFilesPayloadUnicode(t *testing.T) {
+	raw, err := BuildDropFilesPayload([]string{`H:\kuaichuan\姓名-学号.docx`, `H:\kuaichuan\图片.jpg`})
+	if err != nil {
+		t.Fatalf("BuildDropFilesPayload failed: %v", err)
+	}
+	if got := binary.LittleEndian.Uint32(raw[0:4]); got != 20 {
+		t.Fatalf("expected pFiles=20, got %d", got)
+	}
+	if got := binary.LittleEndian.Uint32(raw[16:20]); got != 1 {
+		t.Fatalf("expected fWide=1, got %d", got)
+	}
+	body := raw[20:]
+	if len(body) < 4 || body[len(body)-1] != 0 || body[len(body)-2] != 0 || body[len(body)-3] != 0 || body[len(body)-4] != 0 {
+		t.Fatalf("expected double-NUL UTF-16LE terminator")
+	}
+	u16 := make([]uint16, len(body)/2)
+	for i := range u16 {
+		u16[i] = binary.LittleEndian.Uint16(body[i*2 : i*2+2])
+	}
+	var parts []string
+	start := 0
+	for i, v := range u16 {
+		if v == 0 {
+			if i == start {
+				break
+			}
+			parts = append(parts, string(utf16.Decode(u16[start:i])))
+			start = i + 1
+		}
+	}
+	if len(parts) != 2 || parts[0] != `H:\kuaichuan\姓名-学号.docx` || parts[1] != `H:\kuaichuan\图片.jpg` {
+		t.Fatalf("unexpected decoded drop paths: %#v", parts)
 	}
 }

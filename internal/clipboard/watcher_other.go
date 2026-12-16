@@ -18,3 +18,18 @@ func (w *Watcher) Stop() {}
 func (w *Watcher) ReadCurrent() (Payload, error) {
 	return Payload{}, errors.New("clipboard watcher unsupported on this OS")
 }
+
+// WriteText is unsupported on non-Windows stubs.
+func (w *Watcher) WriteText(text string) error {
+	return errors.New("clipboard write unsupported on this OS")
+}
+
+// WriteFiles is unsupported on non-Windows stubs.
+func (w *Watcher) WriteFiles(paths []string) error {
+	return errors.New("clipboard write unsupported on this OS")
+}
+
+// WriteImageFile is unsupported on non-Windows stubs.
+func (w *Watcher) WriteImageFile(path string) error {
+	return errors.New("clipboard write unsupported on this OS")
+}

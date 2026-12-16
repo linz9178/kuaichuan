@@ -24,6 +24,15 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot "dist") | Out-Null
     $outExe = Join-Path $repoRoot "dist\kuaichuan.exe"
 
+    # Stop any stale running instance of dist\kuaichuan.exe before linking so SingleInstanceLock won't serve an old build.
+    Get-Process -Name "kuaichuan" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -eq $outExe
+    } | ForEach-Object {
+        Write-Host "==> Stopping stale running kuaichuan.exe (PID $($_.Id))..." -ForegroundColor Yellow
+        Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 300
+
     Write-Host "==> Building Windows desktop binary ($outExe)..." -ForegroundColor Cyan
     go build -tags "desktop,production" -ldflags "-w -s -H windowsgui" -o $outExe .
     if ($LASTEXITCODE -ne 0) {

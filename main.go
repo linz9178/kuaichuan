@@ -61,7 +61,7 @@ func main() {
 		},
 		DragAndDrop: &options.DragAndDrop{
 			EnableFileDrop:     true,
-			DisableWebViewDrop: true,
+			DisableWebViewDrop: false,
 		},
 		SingleInstanceLock: &options.SingleInstanceLock{
 			UniqueId:               "com.linz9178.kuaichuan.usb.v1",

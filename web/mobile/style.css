@@ -41,7 +41,7 @@
   --ochre: #b46927;
   --ochre-soft: rgba(180, 105, 39, 0.12);
 
-  --font-serif: "Newsreader", "Noto Serif SC", "Georgia", "Songti SC", serif;
+  --font-serif: "Newsreader", "Noto Serif SC", "Source Han Serif SC", "Songti SC", Georgia, serif;
   --font-sans: "Plus Jakarta Sans", "HarmonyOS Sans SC", "HarmonyOS Sans", "PingFang SC", "Noto Sans SC", sans-serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", ui-monospace, monospace;
 
@@ -66,10 +66,12 @@ body {
   margin: 0;
   padding: 0 0 184px;
   font-family: var(--font-sans);
-  font-size: 14px;
-  line-height: 1.55;
+  font-size: 14.5px;
+  font-weight: 400;
+  line-height: 1.6;
   color: var(--ink-primary);
   background: var(--bg-parchment);
+  text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -281,9 +283,9 @@ body {
 .empty-title {
   margin: 0;
   font-family: var(--font-serif);
-  font-size: 22px;
+  font-size: 24px;
   font-weight: 400;
-  letter-spacing: -0.015em;
+  letter-spacing: 0.01em;
 }
 
 .empty-sub {
@@ -345,8 +347,8 @@ body {
 }
 
 .item-name {
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: 14.5px;
+  font-weight: 500;
   word-break: break-all;
 }
 
@@ -356,14 +358,15 @@ body {
   gap: var(--s-2);
   align-items: center;
   margin-top: var(--s-1);
-  font-size: 11px;
+  font-size: 12px;
   color: var(--ink-secondary);
 }
 
 .dir-badge {
   padding: 1px 8px;
   border-radius: 999px;
-  font-weight: 600;
+  font-weight: 500;
+  font-size: 11.5px;
 }
 
 .dir-badge.pc {
@@ -400,10 +403,29 @@ body {
 .item-actions {
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: var(--s-2);
+}
+
+.btn-secondary-sm {
+  height: 32px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-parchment);
+  color: var(--ink-primary);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-sm);
+  padding: 0 var(--s-3);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .btn-primary-sm {
-  height: 30px;
+  height: 32px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -414,8 +436,8 @@ body {
   border-radius: var(--r-sm);
   padding: 0 var(--s-3);
   font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
 }

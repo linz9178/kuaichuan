@@ -32,15 +32,17 @@ func hashBytes(b []byte) string {
 
 // Watcher monitors OS clipboard changes without CGO.
 type Watcher struct {
-	mu           sync.Mutex
-	enabled      bool
-	lastSeq      uint32
-	ignoreText   string
-	lastDigest   string
-	onCapture    func(Payload)
-	stopCh       chan struct{}
-	stopOnce     sync.Once
-	wg           sync.WaitGroup
+	mu         sync.Mutex
+	clipMu     sync.Mutex
+	enabled    bool
+	lastSeq    uint32
+	ignoreSeq  uint32
+	ignoreText string
+	lastDigest string
+	onCapture  func(Payload)
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	wg         sync.WaitGroup
 }
 
 // NewWatcher creates a clipboard watcher. Call Start() to begin monitoring.
@@ -66,5 +68,16 @@ func (w *Watcher) SetEnabled(enabled bool) {
 func (w *Watcher) MarkSelfText(text string) {
 	w.mu.Lock()
 	w.ignoreText = hashText(text)
+	w.mu.Unlock()
+}
+
+// MarkSelfSeq records a clipboard sequence number produced by Kuaichuan itself so the watcher ignores it.
+func (w *Watcher) MarkSelfSeq(seq uint32) {
+	if seq == 0 {
+		return
+	}
+	w.mu.Lock()
+	w.ignoreSeq = seq
+	w.lastSeq = seq
 	w.mu.Unlock()
 }

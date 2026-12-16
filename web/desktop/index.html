@@ -293,7 +293,11 @@
   <div class="modal-backdrop" id="previewModal" hidden>
     <div class="preview-wrap">
       <img id="previewImg" alt="预览" />
-      <button class="btn" data-close="previewModal">关闭预览</button>
+      <div class="preview-actions">
+        <button class="btn primary" id="previewCopyBtn" type="button">复制图片</button>
+        <button class="btn" id="previewRevealBtn" type="button">打开位置</button>
+        <button class="btn" data-close="previewModal" type="button">关闭预览</button>
+      </div>
     </div>
   </div>
 

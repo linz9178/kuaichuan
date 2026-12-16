@@ -3,7 +3,10 @@
 package clipboard
 
 import (
+	"encoding/binary"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -12,9 +15,12 @@ import (
 )
 
 const (
-	cfUnicodeText = 13
-	cfDIB         = 8
-	cfHDrop       = 15
+	cfUnicodeText  = 13
+	cfDIB          = 8
+	cfHDrop        = 15
+	gmemMoveable   = 0x0002
+	gmemZeroInit   = 0x0040
+	dropEffectCopy = 1
 )
 
 var (
@@ -25,9 +31,14 @@ var (
 	procGetClipboardSequenceNumber = user32.NewProc("GetClipboardSequenceNumber")
 	procOpenClipboard              = user32.NewProc("OpenClipboard")
 	procCloseClipboard             = user32.NewProc("CloseClipboard")
+	procEmptyClipboard             = user32.NewProc("EmptyClipboard")
 	procGetClipboardData           = user32.NewProc("GetClipboardData")
+	procSetClipboardData           = user32.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
+	procRegisterClipboardFormatW   = user32.NewProc("RegisterClipboardFormatW")
 
+	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
+	procGlobalFree    = kernel32.NewProc("GlobalFree")
 	procGlobalLock    = kernel32.NewProc("GlobalLock")
 	procGlobalUnlock  = kernel32.NewProc("GlobalUnlock")
 	procGlobalSize    = kernel32.NewProc("GlobalSize")
@@ -73,11 +84,20 @@ func (w *Watcher) Stop() {
 }
 
 func (w *Watcher) checkOnce() {
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
+
 	seq := getClipboardSeq()
 	w.mu.Lock()
 	enabled := w.enabled
 	prevSeq := w.lastSeq
 	if seq == 0 || seq == prevSeq {
+		w.mu.Unlock()
+		return
+	}
+	if w.ignoreSeq != 0 && seq == w.ignoreSeq {
+		w.ignoreSeq = 0
+		w.lastSeq = seq
 		w.mu.Unlock()
 		return
 	}
@@ -151,15 +171,146 @@ func (w *Watcher) ReadCurrent() (Payload, error) {
 	return Payload{}, errors.New("剪贴板中没有可发送的文本、图片或文件")
 }
 
+// WriteText writes Unicode text to the Windows clipboard and suppresses watcher echo.
+func (w *Watcher) WriteText(text string) error {
+	data := EncodeUTF16Z(text)
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
+
+	if !openClipboardWithRetry() {
+		return errors.New("无法打开系统剪贴板，请重试")
+	}
+	procEmptyClipboard.Call()
+	err := setGlobalClipboardDataLocked(cfUnicodeText, data)
+	procCloseClipboard.Call()
+	if err != nil {
+		return err
+	}
+	w.MarkSelfText(text)
+	w.MarkSelfSeq(getClipboardSeq())
+	return nil
+}
+
+// WriteFiles writes one or more local file/folder paths as CF_HDROP (plus DROPEFFECT_COPY) to the Windows clipboard.
+func (w *Watcher) WriteFiles(paths []string) error {
+	var valid []string
+	for _, p := range paths {
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if clean == "" || clean == "." {
+			continue
+		}
+		if _, err := os.Stat(clean); err != nil {
+			return errors.New("本地文件不存在，可能已被移动或删除")
+		}
+		valid = append(valid, clean)
+	}
+	dropData, err := BuildDropFilesPayload(valid)
+	if err != nil {
+		return err
+	}
+
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
+
+	if !openClipboardWithRetry() {
+		return errors.New("无法打开系统剪贴板，请重试")
+	}
+	procEmptyClipboard.Call()
+	err = setGlobalClipboardDataLocked(cfHDrop, dropData)
+	if err == nil {
+		setPreferredDropEffectLocked(dropEffectCopy)
+	}
+	procCloseClipboard.Call()
+	if err != nil {
+		return err
+	}
+	w.MarkSelfSeq(getClipboardSeq())
+	return nil
+}
+
+// WriteImageFile writes an image file as BOTH CF_HDROP and CF_DIB in one clipboard transaction so users can
+// Ctrl+V directly into Explorer, WeChat, QQ, Word, Paint, Figma, or browsers.
+func (w *Watcher) WriteImageFile(path string) error {
+	clean := filepath.Clean(strings.TrimSpace(path))
+	if _, err := os.Stat(clean); err != nil {
+		return errors.New("本地图片不存在，可能已被移动或删除")
+	}
+	dropData, err := BuildDropFilesPayload([]string{clean})
+	if err != nil {
+		return err
+	}
+	// Best-effort CF_DIB encoding: if format is unsupported (e.g. HEIC/WebP/SVG), CF_HDROP still succeeds.
+	dibData, _ := EncodeFileToDIB(clean)
+
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
+
+	if !openClipboardWithRetry() {
+		return errors.New("无法打开系统剪贴板，请重试")
+	}
+	procEmptyClipboard.Call()
+	err = setGlobalClipboardDataLocked(cfHDrop, dropData)
+	if err == nil {
+		setPreferredDropEffectLocked(dropEffectCopy)
+		if len(dibData) > 0 {
+			_ = setGlobalClipboardDataLocked(cfDIB, dibData)
+		}
+	}
+	procCloseClipboard.Call()
+	if err != nil {
+		return err
+	}
+	w.MarkSelfSeq(getClipboardSeq())
+	return nil
+}
+
 func openClipboardWithRetry() bool {
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 6; i++ {
 		ret, _, _ := procOpenClipboard.Call(0)
 		if ret != 0 {
 			return true
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
 	return false
+}
+
+func setGlobalClipboardDataLocked(format uint32, data []byte) error {
+	if len(data) == 0 {
+		return errors.New("empty clipboard payload")
+	}
+	hMem, _, _ := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(len(data)))
+	if hMem == 0 {
+		return errors.New("GlobalAlloc failed")
+	}
+	ptr, _, _ := procGlobalLock.Call(hMem)
+	if ptr == 0 {
+		procGlobalFree.Call(hMem)
+		return errors.New("GlobalLock failed")
+	}
+	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+	procGlobalUnlock.Call(hMem)
+
+	ret, _, _ := procSetClipboardData.Call(uintptr(format), hMem)
+	if ret == 0 {
+		procGlobalFree.Call(hMem)
+		return errors.New("SetClipboardData failed")
+	}
+	return nil
+}
+
+func setPreferredDropEffectLocked(effect uint32) {
+	namePtr, err := syscall.UTF16PtrFromString("Preferred DropEffect")
+	if err != nil {
+		return
+	}
+	fmtID, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(namePtr)))
+	if fmtID == 0 {
+		return
+	}
+	buf := make([]byte, 4)
+	binary.LittleEndian.PutUint32(buf, effect)
+	_ = setGlobalClipboardDataLocked(uint32(fmtID), buf)
 }
 
 func hasFormat(format uint32) bool {

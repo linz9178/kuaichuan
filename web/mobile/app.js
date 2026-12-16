@@ -41,6 +41,7 @@
     batchSub: document.getElementById('batchSub'),
     lightbox: document.getElementById('lightbox'),
     lightboxImg: document.getElementById('lightboxImg'),
+    lightboxCopy: document.getElementById('lightboxCopy'),
     lightboxDownload: document.getElementById('lightboxDownload'),
     lightboxClose: document.getElementById('lightboxClose'),
     toast: document.getElementById('toast'),
@@ -232,11 +233,16 @@
 
       let actionHtml = '';
       if (it.kind === 'text') {
-        actionHtml = `<button class="btn-primary-sm" data-copy-id="${encodeURIComponent(it.id)}" type="button">复制文字</button>`;
+        actionHtml = `<button class="btn-primary-sm" data-copy-id="${encodeURIComponent(it.id)}" type="button">一键复制</button>`;
       } else if (it.kind === 'folder') {
-        actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}.zip">打包下载 (.zip)</a>`;
+        actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}.zip">打包保存 (.zip)</a>`;
+      } else if (it.kind === 'image') {
+        actionHtml = `
+          <button class="btn-secondary-sm" data-copy-img="${encodeURIComponent(it.id)}" type="button">复制图片</button>
+          <a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}">保存原图</a>
+        `;
       } else {
-        actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}">${it.kind === 'image' ? '保存原图' : '下载文件'}</a>`;
+        actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}">保存到本地</a>`;
       }
 
       return `
@@ -266,6 +272,38 @@
     } catch (e) {}
   }
 
+  async function copyImageById(id) {
+    if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === 'undefined') {
+      showToast('当前浏览器不支持直接复制图片，请点「保存原图」或长按大图');
+      return;
+    }
+    try {
+      const resp = await fetch(`/api/v1/items/${encodeURIComponent(id)}/preview`, { cache: 'no-store' });
+      if (!resp.ok) throw new Error('加载图片失败');
+      const rawBlob = await resp.blob();
+      let pngBlob = rawBlob;
+      if (rawBlob.type !== 'image/png') {
+        const bmp = await createImageBitmap(rawBlob);
+        const canvas = document.createElement('canvas');
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(bmp, 0, 0);
+        pngBlob = await new Promise((resolve, reject) => {
+          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 转换失败'))), 'image/png');
+        });
+      }
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
+      const item = state.items.find((x) => x.id === id);
+      if (item && item.direction === 'pc_to_phone' && !item.picked) {
+        markPicked(item.id);
+      }
+      showToast('已复制图片到手机剪贴板');
+    } catch (e) {
+      showToast('浏览器限制图片复制，请点「保存原图」或长按大图复制');
+    }
+  }
+
   els.itemList.addEventListener('click', async (ev) => {
     const copyBtn = ev.target.closest('[data-copy-id]');
     if (copyBtn) {
@@ -279,13 +317,25 @@
       }
       return;
     }
+    const copyImgBtn = ev.target.closest('[data-copy-img]');
+    if (copyImgBtn) {
+      const id = decodeURIComponent(copyImgBtn.dataset.copyImg);
+      await copyImageById(id);
+      return;
+    }
     const img = ev.target.closest('[data-preview]');
     if (img) {
-      const id = img.dataset.preview;
-      els.lightboxImg.src = `/api/v1/items/${id}/preview`;
-      els.lightboxDownload.href = `/api/v1/items/${id}/download`;
+      const id = decodeURIComponent(img.dataset.preview);
+      els.lightbox.dataset.itemId = id;
+      els.lightboxImg.src = `/api/v1/items/${encodeURIComponent(id)}/preview`;
+      els.lightboxDownload.href = `/api/v1/items/${encodeURIComponent(id)}/download`;
       els.lightbox.hidden = false;
     }
+  });
+
+  els.lightboxCopy.addEventListener('click', async () => {
+    const id = els.lightbox.dataset.itemId;
+    if (id) await copyImageById(id);
   });
 
   els.lightboxClose.addEventListener('click', () => {
