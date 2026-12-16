@@ -39,7 +39,6 @@
     batchBar: document.getElementById('batchBar'),
     batchTitle: document.getElementById('batchTitle'),
     batchSub: document.getElementById('batchSub'),
-    batchDownloadLink: document.getElementById('batchDownloadLink'),
     lightbox: document.getElementById('lightbox'),
     lightboxImg: document.getElementById('lightboxImg'),
     lightboxDownload: document.getElementById('lightboxDownload'),
@@ -188,7 +187,7 @@
     if (pendingFiles.length >= 2) {
       const totalBytes = pendingFiles.reduce((acc, it) => acc + (it.size || 0), 0);
       els.batchTitle.textContent = `有 ${pendingFiles.length} 项待取文件`;
-      els.batchSub.textContent = `总计 ${formatSize(totalBytes)} · 无压缩流式打包`;
+      els.batchSub.textContent = `总计 ${formatSize(totalBytes)} · 流式打包`;
       els.batchBar.hidden = false;
     } else {
       els.batchBar.hidden = true;
@@ -204,7 +203,12 @@
     });
 
     if (filtered.length === 0) {
-      els.itemList.innerHTML = '<div class="empty-state">暂无匹配记录</div>';
+      els.itemList.innerHTML = `
+        <div class="empty-state">
+          <img class="empty-icon-img" src="/icon-192.png" alt="" />
+          <h2 class="empty-title">插上线，随手传。</h2>
+          <div class="empty-sub">在下方选文件、相册，或让电脑拖入文件即可开始</div>
+        </div>`;
       return;
     }
 
@@ -343,6 +347,11 @@
 
   els.refreshBtn.addEventListener('click', fetchState);
 
+  els.textInput.addEventListener('input', () => {
+    els.textInput.style.height = 'auto';
+    els.textInput.style.height = Math.min(els.textInput.scrollHeight, 96) + 'px';
+  });
+
   els.sendTextBtn.addEventListener('click', async () => {
     const text = els.textInput.value;
     if (!text.trim()) {
@@ -353,9 +362,10 @@
     try {
       await sendTextToPC(text);
       els.textInput.value = '';
+      els.textInput.style.height = 'auto';
       showToast('已发给电脑');
     } catch (e) {
-      showToast('发送失败，请检查 USB 线连接');
+      showToast('发送失败，请检查 USB 连接');
     } finally {
       els.sendTextBtn.disabled = false;
     }

@@ -60,6 +60,7 @@ type App struct {
 	clipWatcher  *clipboard.Watcher
 	tray         *Tray
 	trayIconPNG  []byte
+	fontsFS      fs.FS
 	initialPaths []string
 	miniMode     bool
 	quitting     bool
@@ -67,11 +68,12 @@ type App struct {
 }
 
 // NewApp wires config, store, hdc watchdog, clipboard watcher, and the loopback transfer server.
-func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, trayIconPNG []byte, initialPaths []string) (*App, error) {
+func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, trayIconPNG []byte, initialPaths []string) (*App, error) {
 	app := &App{
 		cfg:          cfg.Normalize(),
 		cfgPath:      cfgPath,
 		trayIconPNG:  trayIconPNG,
+		fontsFS:      fontsFS,
 		initialPaths: initialPaths,
 	}
 
@@ -87,6 +89,9 @@ func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, trayIconPNG []byt
 		app.handleUSBChange(st)
 	})
 	app.srv = server.New(app.cfg.Port, app.cfg.ChunkSizeMB, app.storeMgr, app.hdcMgr, mobileFS)
+	if fontsFS != nil {
+		app.srv.SetFontsFS(fontsFS)
+	}
 	app.clipWatcher = clipboard.NewWatcher(app.cfg.AutoSyncPCClipboard, func(p clipboard.Payload) {
 		app.handleClipboardPayload(p)
 	})
@@ -264,9 +269,24 @@ func (a *App) ToggleMiniMode(mini bool) bool {
 	return mini
 }
 
-// MediaHandler serves /media/<id> thumbnails directly inside Wails without any network request.
+// MediaHandler serves /media/<id>, /fonts/*, and /app-icon.png directly inside Wails without any network request.
 func (a *App) MediaHandler() http.Handler {
+	var fontSrv http.Handler
+	if a.fontsFS != nil {
+		fontSrv = http.StripPrefix("/fonts/", http.FileServer(http.FS(a.fontsFS)))
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/app-icon.png" && len(a.trayIconPNG) > 0 {
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Cache-Control", "public, max-age=604800")
+			_, _ = w.Write(a.trayIconPNG)
+			return
+		}
+		if fontSrv != nil && strings.HasPrefix(r.URL.Path, "/fonts/") {
+			w.Header().Set("Cache-Control", "public, max-age=604800")
+			fontSrv.ServeHTTP(w, r)
+			return
+		}
 		if !strings.HasPrefix(r.URL.Path, "/media/") {
 			http.NotFound(w, r)
 			return

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kuaichuan-pwa-v2';
+const CACHE_NAME = 'kuaichuan-pwa-v3';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -7,7 +7,10 @@ const SHELL_ASSETS = [
   '/manifest.json',
   '/icon.svg',
   '/icon-192.png',
-  '/icon-512.png'
+  '/icon-512.png',
+  '/fonts/newsreader-latin-wght-normal.woff2',
+  '/fonts/plus-jakarta-sans-latin-wght-normal.woff2',
+  '/fonts/jetbrains-mono-latin-wght-normal.woff2'
 ];
 
 self.addEventListener('install', (event) => {

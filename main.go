@@ -42,7 +42,7 @@ func main() {
 		cfg = config.Default()
 	}
 
-	app, err := desktop.NewApp(cfg, cfgPath, web.MobileFS(), web.TrayIconPNG(), initialPaths)
+	app, err := desktop.NewApp(cfg, cfgPath, web.MobileFS(), web.FontsFS(), web.TrayIconPNG(), initialPaths)
 	if err != nil {
 		log.Fatalf("初始化 USB 快传失败: %v", err)
 	}

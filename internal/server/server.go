@@ -46,6 +46,7 @@ type Server struct {
 	store    *store.Store
 	usb      USBProvider
 	mobileFS fs.FS
+	fontsFS  fs.FS
 
 	httpSrv *http.Server
 	ln      net.Listener
@@ -75,6 +76,13 @@ func New(port, chunkSizeMB int, st *store.Store, usb USBProvider, mobileFS fs.FS
 	return s
 }
 
+// SetFontsFS attaches embedded WOFF2 fonts to be served under /fonts/.
+func (s *Server) SetFontsFS(fontsFS fs.FS) {
+	s.mu.Lock()
+	s.fontsFS = fontsFS
+	s.mu.Unlock()
+}
+
 // Handler returns the configured HTTP handler (also usable directly with httptest).
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -91,6 +99,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/items/{id}/preview", s.handlePreviewItem)
 	mux.HandleFunc("POST /api/v1/items/{id}/picked", s.handleMarkPicked)
 	mux.HandleFunc("DELETE /api/v1/items/{id}", s.handleDeleteItem)
+
+	mux.HandleFunc("GET /fonts/", func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		ffs := s.fontsFS
+		s.mu.RUnlock()
+		if ffs == nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", "public, max-age=604800")
+		http.StripPrefix("/fonts/", http.FileServer(http.FS(ffs))).ServeHTTP(w, r)
+	})
 
 	if s.mobileFS != nil {
 		fileSrv := http.FileServer(http.FS(s.mobileFS))

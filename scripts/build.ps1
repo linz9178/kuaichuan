@@ -3,8 +3,19 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 try {
-    Write-Host "==> Running Go tests..." -ForegroundColor Cyan
     $env:CGO_ENABLED = "0"
+
+    $winresJson = Join-Path $repoRoot "winres\winres.json"
+    $sysoFile = Join-Path $repoRoot "rsrc_windows_amd64.syso"
+    if ((Test-Path $winresJson) -and ((-not (Test-Path $sysoFile)) -or ((Get-Item $winresJson).LastWriteTime -gt (Get-Item $sysoFile).LastWriteTime))) {
+        Write-Host "==> Generating Windows resource (.syso)..." -ForegroundColor Cyan
+        go run github.com/tc-hib/go-winres@latest make --arch amd64
+        if ($LASTEXITCODE -ne 0) {
+            throw "go-winres failed with exit code $LASTEXITCODE"
+        }
+    }
+
+    Write-Host "==> Running Go tests..." -ForegroundColor Cyan
     go test -v ./...
     if ($LASTEXITCODE -ne 0) {
         throw "go test failed with exit code $LASTEXITCODE"
