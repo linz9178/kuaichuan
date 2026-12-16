@@ -24,12 +24,23 @@ try {
     New-Item -ItemType Directory -Force -Path (Join-Path $repoRoot "dist") | Out-Null
     $outExe = Join-Path $repoRoot "dist\kuaichuan.exe"
 
-    # Stop any stale running instance of dist\kuaichuan.exe before linking so SingleInstanceLock won't serve an old build.
+    # Stop any stale running instance of dist\kuaichuan.exe (and bundled adb.exe) before linking.
+    $hadRunning = $false
     Get-Process -Name "kuaichuan" -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -eq $outExe
     } | ForEach-Object {
+        $hadRunning = $true
         Write-Host "==> Stopping stale running kuaichuan.exe (PID $($_.Id))..." -ForegroundColor Yellow
         Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+    }
+    if ($hadRunning) {
+        $bundledAdb = Join-Path $env:APPDATA "Kuaichuan\tools\adb.exe"
+        Get-Process -Name "adb" -ErrorAction SilentlyContinue | Where-Object {
+            $_.Path -eq $bundledAdb
+        } | ForEach-Object {
+            Write-Host "==> Stopping stale Kuaichuan adb.exe (PID $($_.Id))..." -ForegroundColor Yellow
+            Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue
+        }
     }
     Start-Sleep -Milliseconds 300
 

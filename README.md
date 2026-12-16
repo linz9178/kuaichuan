@@ -34,8 +34,8 @@
 
 ### 1. 下载成品
 前往本仓库的 **[Releases 页面](https://github.com/linz9178/kuaichuan/releases)** 下载最新版本：
-- `kuaichuan-v1.3.0-windows-amd64-bundle.zip`（推荐：含 `kuaichuan.exe` + Google 官方签名 `adb.exe` 与 WinUSB DLL，鸿蒙 4 / 安卓 / 纯血鸿蒙开箱即用）
-- `kuaichuan-v1.3.0-windows-amd64.exe`（单文件绿色版，自动探测系统已安装的 `hdc.exe` / `adb.exe`）
+- `kuaichuan-v1.3.1-windows-amd64-bundle.zip`（推荐：含 `kuaichuan.exe` + Google 官方签名 `adb.exe` 与 WinUSB DLL，鸿蒙 4 / 荣耀 / 安卓 / 纯血鸿蒙免装驱动开箱即用）
+- `kuaichuan-v1.3.1-windows-amd64.exe`（单文件绿色版，自动探测系统已安装的 `hdc.exe` / `adb.exe`）
 
 ### 2. 手机端开启 USB 调试（仅首次）
 1. 手机进入 **设置 → 关于本机**，连续点击 7 次 **HarmonyOS 版本** 开启开发者模式。
