@@ -1,0 +1,182 @@
+package store
+
+import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"testing"
+)
+
+func TestSanitizeFilename(t *testing.T) {
+	cases := map[string]string{
+		`../../evil.txt`:       "evil.txt",
+		`C:\fakepath\测试:1?.mp4`: "测试_1_.mp4",
+		`...`:                  "unnamed_file",
+		`CON.txt`:              "_CON.txt",
+	}
+	for in, want := range cases {
+		if got := SanitizeFilename(in); got != want {
+			t.Fatalf("SanitizeFilename(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestChunkedResumableConcurrentUpload(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	payload := bytes.Repeat([]byte("HarmonyOS7-USB-Fast-Relay-"), 150000) // ~3.9MB
+	chunkSize := 1024 * 1024                                             // 1MB
+	req := InitUploadRequest{
+		ClientID:     "phone-1",
+		Filename:     `..\测试视频.mp4`,
+		Size:         int64(len(payload)),
+		LastModified: 1700000000,
+		ChunkSize:    chunkSize,
+		MimeType:     "video/mp4",
+	}
+
+	init1, err := st.InitUpload(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if init1.Filename != "测试视频.mp4" || init1.TotalChunks != 4 {
+		t.Fatalf("unexpected init1: %+v", init1)
+	}
+
+	// Upload chunks 2 and 0 out-of-order first.
+	for _, idx := range []int{2, 0} {
+		start := idx * chunkSize
+		end := min(start+chunkSize, len(payload))
+		if _, err := st.WriteChunk(init1.UploadID, idx, payload[start:end]); err != nil {
+			t.Fatalf("WriteChunk(%d) failed: %v", idx, err)
+		}
+	}
+
+	// Simulate app restart / resume with a brand-new Store pointing at recvDir.
+	st.Close()
+	st2, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	init2, err := st2.InitUpload(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(init2.UploadedChunks, 0) || !slices.Contains(init2.UploadedChunks, 2) || len(init2.UploadedChunks) != 2 {
+		t.Fatalf("expected resumed chunks [0, 2], got %v", init2.UploadedChunks)
+	}
+
+	// Upload remaining chunks 1 and 3 concurrently.
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for _, idx := range []int{1, 3} {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			start := i * chunkSize
+			end := min(start+chunkSize, len(payload))
+			_, err := st2.WriteChunk(init2.UploadID, i, payload[start:end])
+			errs <- err
+		}(idx)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent WriteChunk error: %v", err)
+		}
+	}
+
+	it, err := st2.CompleteUpload(init2.UploadID)
+	if err != nil {
+		t.Fatalf("CompleteUpload failed: %v", err)
+	}
+	wantHash := sha256.Sum256(payload)
+	if it.SHA256 != hex.EncodeToString(wantHash[:]) {
+		t.Fatalf("SHA256 mismatch: got %s", it.SHA256)
+	}
+
+	gotBytes, err := os.ReadFile(it.LocalPath)
+	if err != nil || !bytes.Equal(gotBytes, payload) {
+		t.Fatalf("final file content mismatch, err=%v", err)
+	}
+}
+
+func TestStreamFolderZipAndPersistence(t *testing.T) {
+	recvDir := t.TempDir()
+	srcDir := filepath.Join(t.TempDir(), "旅行照片")
+	subDir := filepath.Join(srcDir, "高清原图")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "说明.txt"), []byte("纯血鸿蒙7快传"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "Pura90.bin"), []byte{1, 2, 3, 4, 5}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folderItem, err := st.AddLocalPath(srcDir, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if folderItem.Kind != KindFolder || folderItem.FileCount != 2 {
+		t.Fatalf("unexpected folder item: %+v", folderItem)
+	}
+
+	var buf bytes.Buffer
+	if err := StreamFolderZip(&buf, folderItem.LocalPath); err != nil {
+		t.Fatalf("StreamFolderZip failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader failed: %v", err)
+	}
+
+	files := make(map[string]string)
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		files[f.Name] = string(b)
+	}
+	if files["说明.txt"] != "纯血鸿蒙7快传" {
+		t.Fatalf("missing or corrupted 说明.txt: %+v", files)
+	}
+	if files["高清原图/Pura90.bin"] != string([]byte{1, 2, 3, 4, 5}) {
+		t.Fatalf("missing or corrupted nested file: %+v", files)
+	}
+
+	// Verify persistence across Store reload + DeleteItem safety on PC source folder.
+	stReload, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stReload.Items()) != 1 {
+		t.Fatalf("expected 1 persisted item, got %d", len(stReload.Items()))
+	}
+	stReload.DeleteItem(folderItem.ID, true)
+	if _, err := os.Stat(srcDir); err != nil {
+		t.Fatalf("source folder outside receiveDir must NEVER be deleted: %v", err)
+	}
+}

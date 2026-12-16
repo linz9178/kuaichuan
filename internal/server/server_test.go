@@ -1,0 +1,155 @@
+package server
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"testing/fstest"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/linz9178/kuaichuan/internal/hdc"
+	"github.com/linz9178/kuaichuan/internal/store"
+)
+
+type stubUSB struct{}
+
+func (stubUSB) Status() hdc.Status {
+	return hdc.Status{
+		State:        hdc.StateConnected,
+		DeviceID:     "6YB0226912024754",
+		OSVersion:    "MLN-AL00 7.0.0.130",
+		Port:         18899,
+		TunnelActive: true,
+		PhoneURL:     "http://127.0.0.1:18899",
+	}
+}
+
+func TestServerFullFlow(t *testing.T) {
+	recvDir := t.TempDir()
+	var srv *Server
+	st, err := store.NewStore(recvDir, func(evt store.Event) {
+		if srv != nil {
+			srv.BroadcastEvent(evt.Type, evt)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mockFS := fstest.MapFS{
+		"index.html": {Data: []byte("<html>PWA</html>")},
+	}
+	srv = New(18899, 4, st, stubUSB{}, mockFS)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Connect WebSocket to verify real-time push.
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer wsConn.Close()
+
+	// 2. Post text from phone.
+	resp, err := http.Post(ts.URL+"/api/v1/text", "application/json", strings.NewReader(`{"text":"来自Pura90Pro的文本"}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST /api/v1/text failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, rawWS, err := wsConn.ReadMessage()
+	if err != nil || !strings.Contains(string(rawWS), "item_added") {
+		t.Fatalf("expected item_added ws event, got %q err=%v", string(rawWS), err)
+	}
+
+	// 3. Chunked upload + Range download verification.
+	payload := bytes.Repeat([]byte("USB20-TEST-CHUNK-"), 90000) // ~1.53 MB
+	chunkSize := 512 * 1024
+	initBody, _ := json.Marshal(store.InitUploadRequest{
+		ClientID:  "pwa-1",
+		Filename:  "测试视频.mp4",
+		Size:      int64(len(payload)),
+		ChunkSize: chunkSize,
+	})
+	initResp, err := http.Post(ts.URL+"/api/v1/uploads/init", "application/json", bytes.NewReader(initBody))
+	if err != nil || initResp.StatusCode != http.StatusOK {
+		t.Fatalf("init upload failed: %v", err)
+	}
+	var initData store.InitUploadResponse
+	_ = json.NewDecoder(initResp.Body).Decode(&initData)
+	initResp.Body.Close()
+
+	client := &http.Client{}
+	for idx := 0; idx < initData.TotalChunks; idx++ {
+		start := idx * chunkSize
+		end := min(start+chunkSize, len(payload))
+		req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/api/v1/uploads/%s/chunks/%d", ts.URL, initData.UploadID, idx), bytes.NewReader(payload[start:end]))
+		putResp, err := client.Do(req)
+		if err != nil || putResp.StatusCode != http.StatusOK {
+			t.Fatalf("PUT chunk %d failed: %v", idx, err)
+		}
+		putResp.Body.Close()
+	}
+
+	compResp, err := http.Post(ts.URL+"/api/v1/uploads/"+initData.UploadID+"/complete", "application/json", nil)
+	if err != nil || compResp.StatusCode != http.StatusCreated {
+		t.Fatalf("complete upload failed: %v", err)
+	}
+	var uploadedItem store.Item
+	_ = json.NewDecoder(compResp.Body).Decode(&uploadedItem)
+	compResp.Body.Close()
+
+	// Verify localPath is redacted in public API response.
+	if uploadedItem.LocalPath != "" {
+		t.Fatalf("expected LocalPath redacted in public API, got %q", uploadedItem.LocalPath)
+	}
+
+	// Verify Range download works.
+	rangeReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/items/"+uploadedItem.ID+"/download", nil)
+	rangeReq.Header.Set("Range", "bytes=0-99")
+	dlResp, err := client.Do(rangeReq)
+	if err != nil || dlResp.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %v err=%v", dlResp, err)
+	}
+	partBytes, _ := io.ReadAll(dlResp.Body)
+	dlResp.Body.Close()
+	if !bytes.Equal(partBytes, payload[:100]) {
+		t.Fatalf("Range download content mismatch")
+	}
+
+	// 4. Folder streaming ZIP download.
+	srcFolder := filepath.Join(t.TempDir(), "素材包")
+	if err := os.MkdirAll(srcFolder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcFolder, "notes.txt"), []byte("hello harmony"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	folderItem, err := st.AddLocalPath(srcFolder, store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	zipResp, err := http.Get(ts.URL + "/api/v1/items/" + folderItem.ID + "/download")
+	if err != nil || zipResp.StatusCode != http.StatusOK {
+		t.Fatalf("folder zip download failed: %v", err)
+	}
+	zipBytes, _ := io.ReadAll(zipResp.Body)
+	zipResp.Body.Close()
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil || len(zr.File) != 1 || zr.File[0].Name != "notes.txt" {
+		t.Fatalf("invalid streamed zip: err=%v files=%v", err, zr)
+	}
+}

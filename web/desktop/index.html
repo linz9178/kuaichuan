@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>USB 快传 · Kuaichuan</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="header">
+    <div class="header-left">
+      <div class="logo">⚡</div>
+      <div>
+        <div class="title-row">
+          <h1>USB 快传 · Kuaichuan</h1>
+          <span class="tag-offline">纯 USB 有线 · 零网络</span>
+        </div>
+        <div class="usb-sub" id="usbSub">正在初始化 USB 检测...</div>
+      </div>
+    </div>
+
+    <div class="header-right">
+      <div class="usb-pill" id="usbPill">
+        <span class="dot"></span>
+        <span id="usbStateText">检测中</span>
+      </div>
+
+      <button class="url-pill" id="copyUrlBtn" title="点击复制手机访问地址">
+        <span>📱</span>
+        <span id="phoneUrlText">http://127.0.0.1:18899</span>
+        <span class="copy-tag">复制</span>
+      </button>
+
+      <button class="btn" id="guideBtn">手机怎么用</button>
+      <button class="btn" id="reconnectBtn">重连 USB</button>
+      <button class="btn" id="openDirBtn">打开接收目录</button>
+      <button class="btn" id="settingsBtn">设置</button>
+    </div>
+  </header>
+
+  <div class="error-banner" id="serverErrorBanner" hidden></div>
+
+  <main class="workspace">
+    <!-- Left Column: Send Zone -->
+    <section class="panel left-panel">
+      <div class="drop-zone" id="dropZone">
+        <div class="drop-icon">📂</div>
+        <div class="drop-title">拖入文件或整个文件夹到这里</div>
+        <div class="drop-desc">支持多文件直传、整文件夹流式打包下载 · 也支持 Ctrl+V 直接粘贴截图</div>
+        <div class="drop-actions">
+          <button class="btn primary" id="pickFilesBtn">选择文件</button>
+          <button class="btn secondary" id="pickFolderBtn">选择文件夹</button>
+        </div>
+      </div>
+
+      <div class="card text-card">
+        <div class="card-head">
+          <h2>文字 / 剪贴板快传</h2>
+          <span class="hint">Ctrl+Enter 发送文字 · Ctrl+V 粘贴截图</span>
+        </div>
+        <textarea id="textBox" rows="4" placeholder="输入文字、链接或代码片段发给手机；也可直接在这里 Ctrl+V 粘贴电脑截图..."></textarea>
+        <div class="text-footer">
+          <span class="muted" id="recvDirPreview">接收目录：--</span>
+          <button class="btn primary" id="sendTextBtn">发给手机</button>
+        </div>
+      </div>
+
+      <div class="card uploads-card" id="uploadsCard" hidden>
+        <div class="card-head">
+          <h2>手机正在传给电脑</h2>
+          <span class="hint" id="uploadCount">0 个任务</span>
+        </div>
+        <div id="uploadList" class="upload-list"></div>
+      </div>
+    </section>
+
+    <!-- Right Column: Relay History -->
+    <section class="panel right-panel">
+      <div class="history-head">
+        <div class="filter-tabs" id="filterTabs">
+          <button class="tab active" data-filter="all">全部</button>
+          <button class="tab" data-filter="pc_to_phone">发给手机</button>
+          <button class="tab" data-filter="phone_to_pc">来自手机</button>
+          <button class="tab" data-filter="clips">文字与截图</button>
+        </div>
+        <button class="btn danger-ghost" id="clearBtn">清空列表</button>
+      </div>
+
+      <div id="itemList" class="item-list">
+        <div class="empty-state">
+          <div class="empty-emoji">🔌</div>
+          <div>把文件/文件夹拖到左边，或用手机浏览器打开 <code>http://127.0.0.1:18899</code> 开始互传</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Guide Modal -->
+  <div class="modal-backdrop" id="guideModal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h3>📱 手机端使用指南（纯血鸿蒙 / 华为浏览器）</h3>
+        <button class="icon-close" data-close="guideModal">✕</button>
+      </div>
+      <div class="modal-body guide-body">
+        <ol>
+          <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于本机</code> 连点 7 次 HarmonyOS 版本；再到 <code>系统和更新 → 开发人员选项</code> 打开 <strong>USB 调试</strong>，插线时勾选“始终允许”。</li>
+          <li><strong>确认本工具顶部显示「已连接」</strong>：代表电脑已经通过 <code>hdc</code> 打通了纯 USB 隧道。</li>
+          <li><strong>手机浏览器打开地址</strong>：在华为自带浏览器输入 <code id="guideUrl">http://127.0.0.1:18899</code>（无需 Wi-Fi，开飞行模式也能用）。</li>
+          <li><strong>添加到桌面当小程序</strong>：在华为浏览器点底部菜单「添加至桌面 / 添加书签」，以后插上数据线点一下桌面图标就能秒传！</li>
+        </ol>
+      </div>
+      <div class="modal-foot">
+        <button class="btn primary" data-close="guideModal">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal">
+      <div class="modal-head">
+        <h3>⚙️ 设置</h3>
+        <button class="icon-close" data-close="settingsModal">✕</button>
+      </div>
+      <div class="modal-body settings-body">
+        <label class="field">
+          <span>手机文件默认接收目录</span>
+          <div class="field-row">
+            <input id="cfgRecvDir" type="text" readonly />
+            <button class="btn" id="chooseRecvBtn">更改</button>
+          </div>
+        </label>
+        <label class="field">
+          <span>本地 USB 转发端口（默认 18899，修改后重启软件生效）</span>
+          <input id="cfgPort" type="number" min="1024" max="65535" />
+        </label>
+        <label class="field">
+          <span>自定义 hdc.exe 路径（留空则自动探测 HiSuite / DevEco）</span>
+          <input id="cfgHdcPath" type="text" placeholder="自动探测" />
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-close="settingsModal">取消</button>
+        <button class="btn primary" id="saveSettingsBtn">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Image Preview Modal -->
+  <div class="modal-backdrop" id="previewModal" hidden>
+    <div class="preview-wrap">
+      <img id="previewImg" alt="预览" />
+      <button class="btn" data-close="previewModal">关闭预览</button>
+    </div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

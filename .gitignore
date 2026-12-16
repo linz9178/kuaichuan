@@ -1,0 +1,20 @@
+# Build outputs & binaries
+dist/
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Local runtime & temp data
+data/
+.kuaichuan_tmp/
+*.log
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
