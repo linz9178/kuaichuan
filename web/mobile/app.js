@@ -10,8 +10,14 @@
     items: [],
     filter: 'all',
     chunkSize: 4 * 1024 * 1024,
-    uploads: new Map(), // localKey -> upload task UI state
+    uploads: new Map(),
     ws: null,
+  };
+
+  const ICONS = {
+    file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5h16v2"/><path d="M12 5v14"/><path d="M9 19h6"/></svg>',
   };
 
   const els = {
@@ -22,12 +28,18 @@
     dismissTipBtn: document.getElementById('dismissTipBtn'),
     fileInput: document.getElementById('fileInput'),
     mediaInput: document.getElementById('mediaInput'),
+    quickPasteBtn: document.getElementById('quickPasteBtn'),
     uploadList: document.getElementById('uploadList'),
     textInput: document.getElementById('textInput'),
     sendTextBtn: document.getElementById('sendTextBtn'),
     refreshBtn: document.getElementById('refreshBtn'),
     filterTabs: document.getElementById('filterTabs'),
+    pendingTabBtn: document.getElementById('pendingTabBtn'),
     itemList: document.getElementById('itemList'),
+    batchBar: document.getElementById('batchBar'),
+    batchTitle: document.getElementById('batchTitle'),
+    batchSub: document.getElementById('batchSub'),
+    batchDownloadLink: document.getElementById('batchDownloadLink'),
     lightbox: document.getElementById('lightbox'),
     lightboxImg: document.getElementById('lightboxImg'),
     lightboxDownload: document.getElementById('lightboxDownload'),
@@ -58,8 +70,7 @@
 
   function formatTime(iso) {
     if (!iso) return '';
-    const d = new Date(iso);
-    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    return new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   }
 
   function escapeHtml(str) {
@@ -70,7 +81,6 @@
       .replace(/"/g, '&quot;');
   }
 
-  // Show PWA tip only when running inside mobile browser tab (not standalone)
   const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
   if (!isStandalone && !localStorage.getItem('kuaichuan_hide_tip')) {
     els.pwaTip.hidden = false;
@@ -97,9 +107,7 @@
         els.deviceInfo.textContent = data.usb.osVersion;
       }
       renderItems();
-    } catch (e) {
-      showToast('刷新失败，请检查 USB 线连接');
-    }
+    } catch (e) {}
   }
 
   function setConnStatus(ok, label) {
@@ -109,13 +117,16 @@
 
   let wsRetryMs = 1000;
   function connectWS() {
+    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`);
     state.ws = ws;
 
     ws.onopen = () => {
       wsRetryMs = 1000;
-      setConnStatus(true, 'USB 有线直连');
+      setConnStatus(true, 'USB 直连');
       fetchState();
     };
 
@@ -123,9 +134,14 @@
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'item_added' && msg.payload) {
-          const exists = state.items.some((x) => x.id === msg.payload.id);
-          if (!exists) {
+          if (!state.items.some((x) => x.id === msg.payload.id)) {
             state.items.unshift(msg.payload);
+            renderItems();
+          }
+        } else if (msg.type === 'item_updated' && msg.payload) {
+          const idx = state.items.findIndex((x) => x.id === msg.payload.id);
+          if (idx >= 0) {
+            state.items[idx] = msg.payload;
             renderItems();
           }
         } else if (msg.type === 'item_deleted' && msg.payload) {
@@ -141,7 +157,8 @@
     };
 
     ws.onclose = () => {
-      setConnStatus(false, '重连中...');
+      state.ws = null;
+      setConnStatus(false, '重连中');
       setTimeout(connectWS, wsRetryMs);
       wsRetryMs = Math.min(wsRetryMs * 1.5, 5000);
     };
@@ -151,8 +168,41 @@
     };
   }
 
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+        connectWS();
+      } else {
+        fetchState();
+      }
+    }
+  });
+
+  function updateBasketSummary() {
+    const pendingFiles = state.items.filter(
+      (it) => it.direction === 'pc_to_phone' && !it.picked && (it.kind === 'file' || it.kind === 'image' || it.kind === 'folder')
+    );
+    const pendingAll = state.items.filter((it) => it.direction === 'pc_to_phone' && !it.picked);
+    els.pendingTabBtn.textContent = pendingAll.length > 0 ? `待取 (${pendingAll.length})` : '待取';
+
+    if (pendingFiles.length >= 2) {
+      const totalBytes = pendingFiles.reduce((acc, it) => acc + (it.size || 0), 0);
+      els.batchTitle.textContent = `有 ${pendingFiles.length} 项待取文件`;
+      els.batchSub.textContent = `总计 ${formatSize(totalBytes)} · 无压缩流式打包`;
+      els.batchBar.hidden = false;
+    } else {
+      els.batchBar.hidden = true;
+    }
+  }
+
   function renderItems() {
-    const filtered = state.items.filter((it) => state.filter === 'all' || it.direction === state.filter);
+    updateBasketSummary();
+    const filtered = state.items.filter((it) => {
+      if (state.filter === 'all') return true;
+      if (state.filter === 'pending') return it.direction === 'pc_to_phone' && !it.picked;
+      return it.direction === state.filter;
+    });
+
     if (filtered.length === 0) {
       els.itemList.innerHTML = '<div class="empty-state">暂无匹配记录</div>';
       return;
@@ -161,31 +211,24 @@
     els.itemList.innerHTML = filtered.map((it) => {
       const isPC = it.direction === 'pc_to_phone';
       const dirLabel = isPC ? '<span class="dir-badge pc">电脑发来</span>' : '<span class="dir-badge phone">手机发出</span>';
+      const pickedPill = isPC && it.picked ? '<span class="picked-pill">已取</span>' : '';
 
-      let thumbOrIcon = '<div class="item-icon">📄</div>';
-      if (it.kind === 'folder') {
-        thumbOrIcon = '<div class="item-icon">📁</div>';
-      } else if (it.kind === 'text') {
-        thumbOrIcon = '<div class="item-icon">📝</div>';
-      } else if (it.kind === 'image') {
+      let thumbOrIcon = `<div class="item-icon">${ICONS.file}</div>`;
+      if (it.kind === 'folder') thumbOrIcon = `<div class="item-icon">${ICONS.folder}</div>`;
+      else if (it.kind === 'text') thumbOrIcon = `<div class="item-icon">${ICONS.text}</div>`;
+      else if (it.kind === 'image') {
         thumbOrIcon = `<img class="item-thumb" src="/api/v1/items/${encodeURIComponent(it.id)}/preview" loading="lazy" data-preview="${encodeURIComponent(it.id)}" alt="图片" />`;
       }
 
       let metaExtra = formatSize(it.size);
-      if (it.kind === 'folder') {
-        metaExtra = `${it.fileCount || 0} 个文件 · ${formatSize(it.size)}`;
-      } else if (it.kind === 'text') {
-        metaExtra = `${it.size} 字符`;
-      }
+      if (it.kind === 'folder') metaExtra = `${it.fileCount || 0} 个文件 · ${formatSize(it.size)}`;
+      else if (it.kind === 'text') metaExtra = `${it.size} 字符`;
 
-      let bodyHtml = '';
-      if (it.kind === 'text') {
-        bodyHtml = `<div class="item-text-box">${escapeHtml(it.text)}</div>`;
-      }
+      const bodyHtml = it.kind === 'text' ? `<div class="item-text-box">${escapeHtml(it.text)}</div>` : '';
 
       let actionHtml = '';
       if (it.kind === 'text') {
-        actionHtml = `<button class="btn-primary-sm" data-copy-id="${encodeURIComponent(it.id)}">复制文字</button>`;
+        actionHtml = `<button class="btn-primary-sm" data-copy-id="${encodeURIComponent(it.id)}" type="button">复制文字</button>`;
       } else if (it.kind === 'folder') {
         actionHtml = `<a class="btn-primary-sm" href="/api/v1/items/${encodeURIComponent(it.id)}/download" download="${escapeHtml(it.name)}.zip">打包下载 (.zip)</a>`;
       } else {
@@ -193,17 +236,16 @@
       }
 
       return `
-        <div class="item-card">
+        <div class="item-card ${it.picked ? 'picked' : ''}">
           <div class="item-top">
-            <div class="item-title-wrap">
-              ${thumbOrIcon}
-              <div class="item-info">
-                <div class="item-name">${escapeHtml(it.name)}</div>
-                <div class="item-meta">
-                  ${dirLabel}
-                  <span>${metaExtra}</span>
-                  <span>${formatTime(it.createdAt)}</span>
-                </div>
+            ${thumbOrIcon}
+            <div class="item-info">
+              <div class="item-name">${escapeHtml(it.name)}</div>
+              <div class="item-meta">
+                ${dirLabel}
+                ${pickedPill}
+                <span class="mono">${metaExtra}</span>
+                <span class="mono">${formatTime(it.createdAt)}</span>
               </div>
             </div>
           </div>
@@ -214,6 +256,12 @@
     }).join('');
   }
 
+  async function markPicked(id) {
+    try {
+      await fetch(`/api/v1/items/${encodeURIComponent(id)}/picked`, { method: 'POST' });
+    } catch (e) {}
+  }
+
   els.itemList.addEventListener('click', async (ev) => {
     const copyBtn = ev.target.closest('[data-copy-id]');
     if (copyBtn) {
@@ -221,6 +269,9 @@
       const item = state.items.find((x) => x.id === id);
       if (item && item.text) {
         await copyText(item.text);
+        if (item.direction === 'pc_to_phone' && !item.picked) {
+          markPicked(item.id);
+        }
       }
       return;
     }
@@ -242,7 +293,7 @@
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
-        showToast('已复制到剪贴板');
+        showToast('已复制到手机剪贴板');
         return;
       }
     } catch (e) {}
@@ -254,8 +305,32 @@
     ta.select();
     document.execCommand('copy');
     document.body.removeChild(ta);
-    showToast('已复制到剪贴板');
+    showToast('已复制到手机剪贴板');
   }
+
+  async function sendTextToPC(text) {
+    const resp = await fetch('/api/v1/text', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (!resp.ok) throw new Error('发送失败');
+  }
+
+  els.quickPasteBtn.addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        const txt = await navigator.clipboard.readText();
+        if (txt && txt.trim()) {
+          await sendTextToPC(txt);
+          showToast('已从剪贴板秒发电脑');
+          return;
+        }
+      }
+    } catch (e) {}
+    els.textInput.focus();
+    showToast('请在下方长按粘贴后点发送');
+  });
 
   els.filterTabs.addEventListener('click', (ev) => {
     const btn = ev.target.closest('.tab');
@@ -276,16 +351,11 @@
     }
     els.sendTextBtn.disabled = true;
     try {
-      const resp = await fetch('/api/v1/text', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-      if (!resp.ok) throw new Error('发送失败');
+      await sendTextToPC(text);
       els.textInput.value = '';
       showToast('已发给电脑');
     } catch (e) {
-      showToast('发送失败，请检查连接');
+      showToast('发送失败，请检查 USB 线连接');
     } finally {
       els.sendTextBtn.disabled = false;
     }
@@ -298,21 +368,21 @@
       const speed = t.speedBps > 0 ? `${(t.speedBps / 1048576).toFixed(2)} MB/s` : '--';
       let ctrl = '';
       if (t.status === 'uploading') {
-        ctrl = `<button class="btn-mini" data-cancel="${t.key}">取消</button>`;
+        ctrl = `<button class="btn-mini" data-cancel="${t.key}" type="button">取消</button>`;
       } else if (t.status === 'error') {
-        ctrl = `<button class="btn-mini retry" data-retry="${t.key}">断点续传</button>`;
+        ctrl = `<button class="btn-mini retry" data-retry="${t.key}" type="button">断点续传</button>`;
       } else if (t.status === 'completed') {
-        ctrl = '<span style="color:#0f766e">已完成</span>';
+        ctrl = '<span style="color:#2F6F5E;font-weight:600">已完成</span>';
       }
       return `
         <div class="upload-item">
           <div class="upload-row">
             <span class="upload-name">${escapeHtml(t.file.name)}</span>
-            <span>${pct}%</span>
+            <span class="mono">${pct}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
           <div class="upload-meta">
-            <span>${formatSize(t.receivedBytes)} / ${formatSize(t.totalBytes)} · ${speed}</span>
+            <span class="mono">${formatSize(t.receivedBytes)} / ${formatSize(t.totalBytes)} · ${speed}</span>
             ${ctrl}
           </div>
         </div>
@@ -338,9 +408,7 @@
     const retryBtn = ev.target.closest('[data-retry]');
     if (retryBtn) {
       const task = state.uploads.get(retryBtn.dataset.retry);
-      if (task) {
-        startChunkedUpload(task);
-      }
+      if (task) startChunkedUpload(task);
     }
   });
 
@@ -406,7 +474,6 @@
       const totalChunks = initData.TotalChunks || initData.totalChunks;
       const chunkSize = initData.chunkSize || state.chunkSize;
 
-      // Calculate already uploaded bytes for resumed progress bar.
       let alreadyBytes = 0;
       for (const idx of doneSet) {
         const start = idx * chunkSize;

@@ -11,23 +11,33 @@ import (
 const (
 	DefaultPort        = 18899
 	DefaultChunkSizeMB = 4
+	CurrentVersion     = 2
 )
 
 // Config holds persisted desktop daemon and transfer settings.
 type Config struct {
-	Port         int    `json:"port"`
-	ReceiveDir   string `json:"receiveDir"`
-	HDCPath      string `json:"hdcPath"`
-	ChunkSizeMB  int    `json:"chunkSizeMB"`
-	AutoCopyText bool   `json:"autoCopyText"`
+	Version             int    `json:"version"`
+	Port                int    `json:"port"`
+	ReceiveDir          string `json:"receiveDir"`
+	HDCPath             string `json:"hdcPath"`
+	ChunkSizeMB         int    `json:"chunkSizeMB"`
+	AutoCopyFromPhone   bool   `json:"autoCopyFromPhone"`
+	AutoSyncPCClipboard bool   `json:"autoSyncPCClipboard"`
+	MinimizeToTray      bool   `json:"minimizeToTray"`
+	NotifyOnReceive     bool   `json:"notifyOnReceive"`
 }
 
 // Default returns a Config populated with safe defaults.
 func Default() Config {
 	return Config{
-		Port:        DefaultPort,
-		ReceiveDir:  defaultReceiveDir(),
-		ChunkSizeMB: DefaultChunkSizeMB,
+		Version:             CurrentVersion,
+		Port:                DefaultPort,
+		ReceiveDir:          defaultReceiveDir(),
+		ChunkSizeMB:         DefaultChunkSizeMB,
+		AutoCopyFromPhone:   true,
+		AutoSyncPCClipboard: false,
+		MinimizeToTray:      true,
+		NotifyOnReceive:     true,
 	}
 }
 
@@ -50,6 +60,9 @@ func DefaultConfigPath() (string, error) {
 
 // Normalize fills missing or out-of-range fields with safe defaults.
 func (c Config) Normalize() Config {
+	if c.Version < CurrentVersion {
+		c.Version = CurrentVersion
+	}
 	if c.Port < 1024 || c.Port > 65535 {
 		c.Port = DefaultPort
 	}
@@ -74,15 +87,24 @@ func Load(path string) (Config, error) {
 		}
 		return cfg, err
 	}
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	var raw Config
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return Default(), err
 	}
-	return cfg.Normalize(), nil
+	if raw.Version < CurrentVersion {
+		// Upgrade v1 config cleanly while enabling frictionless v2 defaults.
+		raw.Version = CurrentVersion
+		raw.AutoCopyFromPhone = true
+		raw.MinimizeToTray = true
+		raw.NotifyOnReceive = true
+	}
+	return raw.Normalize(), nil
 }
 
 // Save writes configuration atomically to path.
 func Save(path string, cfg Config) error {
 	cfg = cfg.Normalize()
+	cfg.Version = CurrentVersion
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

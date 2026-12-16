@@ -6,7 +6,15 @@
     items: [],
     uploads: new Map(),
     config: null,
+    integrations: { sendTo: false, autoStart: false },
+    miniMode: false,
     filter: 'all',
+  };
+
+  const ICONS = {
+    file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5h16v2"/><path d="M12 5v14"/><path d="M9 19h6"/></svg>',
   };
 
   const els = {
@@ -16,6 +24,9 @@
     phoneUrlText: document.getElementById('phoneUrlText'),
     guideUrl: document.getElementById('guideUrl'),
     copyUrlBtn: document.getElementById('copyUrlBtn'),
+    autoClipBtn: document.getElementById('autoClipBtn'),
+    miniModeBtn: document.getElementById('miniModeBtn'),
+    miniModeLabel: document.getElementById('miniModeLabel'),
     guideBtn: document.getElementById('guideBtn'),
     reconnectBtn: document.getElementById('reconnectBtn'),
     openDirBtn: document.getElementById('openDirBtn'),
@@ -23,6 +34,7 @@
     serverErrorBanner: document.getElementById('serverErrorBanner'),
     pickFilesBtn: document.getElementById('pickFilesBtn'),
     pickFolderBtn: document.getElementById('pickFolderBtn'),
+    pasteClipBtn: document.getElementById('pasteClipBtn'),
     textBox: document.getElementById('textBox'),
     sendTextBtn: document.getElementById('sendTextBtn'),
     recvDirPreview: document.getElementById('recvDirPreview'),
@@ -40,6 +52,13 @@
     chooseRecvBtn: document.getElementById('chooseRecvBtn'),
     cfgPort: document.getElementById('cfgPort'),
     cfgHdcPath: document.getElementById('cfgHdcPath'),
+    prefAutoCopyPhone: document.getElementById('prefAutoCopyPhone'),
+    prefAutoSyncPC: document.getElementById('prefAutoSyncPC'),
+    prefMinimizeTray: document.getElementById('prefMinimizeTray'),
+    prefNotify: document.getElementById('prefNotify'),
+    intSendTo: document.getElementById('intSendTo'),
+    intAutoStart: document.getElementById('intAutoStart'),
+    quitAppBtn: document.getElementById('quitAppBtn'),
     saveSettingsBtn: document.getElementById('saveSettingsBtn'),
     toast: document.getElementById('toast'),
   };
@@ -78,6 +97,12 @@
       .replace(/"/g, '&quot;');
   }
 
+  function applyMiniMode(mini) {
+    state.miniMode = !!mini;
+    document.body.classList.toggle('mini-mode', state.miniMode);
+    els.miniModeLabel.textContent = state.miniMode ? '还原' : '迷你槽';
+  }
+
   function renderUSB(usb) {
     if (!usb) return;
     state.usb = usb;
@@ -99,7 +124,7 @@
     els.usbSub.textContent = details.join(' · ') || '等待 USB 连接';
 
     if (usb.phoneUrl) {
-      els.phoneUrlText.textContent = usb.phoneUrl;
+      els.phoneUrlText.textContent = usb.phoneUrl.replace(/^https?:\/\//, '');
       els.guideUrl.textContent = usb.phoneUrl;
     }
   }
@@ -120,10 +145,10 @@
         <div class="upload-row-item">
           <div class="upload-row-top">
             <span>${escapeHtml(u.filename)}</span>
-            <span>${pct}%</span>
+            <span class="mono">${pct}%</span>
           </div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
-          <div class="upload-row-sub">${formatSize(u.receivedBytes)} / ${formatSize(u.totalBytes)} · ${speed}</div>
+          <div class="upload-row-sub mono">${formatSize(u.receivedBytes)} / ${formatSize(u.totalBytes)} · ${speed}</div>
         </div>
       `;
     }).join('');
@@ -132,15 +157,18 @@
   function renderItems() {
     const filtered = state.items.filter((it) => {
       if (state.filter === 'all') return true;
+      if (state.filter === 'pending') return it.direction === 'pc_to_phone' && !it.picked;
       if (state.filter === 'clips') return it.kind === 'text' || it.kind === 'image';
       return it.direction === state.filter;
     });
 
     if (filtered.length === 0) {
+      const url = (state.usb && state.usb.phoneUrl) || 'http://127.0.0.1:18899';
       els.itemList.innerHTML = `
         <div class="empty-state">
-          <div class="empty-emoji">🔌</div>
-          <div>暂无记录。把文件/文件夹拖到左边，或用手机浏览器打开 <code>${escapeHtml(els.phoneUrlText.textContent)}</code> 开始互传</div>
+          <div class="empty-icon" aria-hidden="true">${ICONS.file}</div>
+          <div class="empty-title">暂无匹配的传输记录</div>
+          <div class="empty-sub">把文件/文件夹拖到左侧，或用手机浏览器访问 <code class="mono">${escapeHtml(url)}</code></div>
         </div>`;
       return;
     }
@@ -150,10 +178,11 @@
       const dirBadge = isPC
         ? '<span class="dir-badge pc">发给手机</span>'
         : '<span class="dir-badge phone">来自手机</span>';
+      const pickedBadge = isPC && it.picked ? '<span class="picked-badge">手机已取</span>' : '';
 
-      let iconHtml = '<div class="item-icon">📄</div>';
-      if (it.kind === 'folder') iconHtml = '<div class="item-icon">📁</div>';
-      else if (it.kind === 'text') iconHtml = '<div class="item-icon">📝</div>';
+      let iconHtml = `<div class="item-icon">${ICONS.file}</div>`;
+      if (it.kind === 'folder') iconHtml = `<div class="item-icon">${ICONS.folder}</div>`;
+      else if (it.kind === 'text') iconHtml = `<div class="item-icon">${ICONS.text}</div>`;
       else if (it.kind === 'image') {
         iconHtml = `<img class="item-thumb" src="/media/${encodeURIComponent(it.id)}" data-preview="${encodeURIComponent(it.id)}" alt="图片" />`;
       }
@@ -170,7 +199,7 @@
       if (it.kind === 'text') {
         btns.push(`<button class="btn" data-copy-id="${encodeURIComponent(it.id)}">复制</button>`);
       } else if (it.localPath) {
-        btns.push(`<button class="btn" data-reveal-id="${encodeURIComponent(it.id)}">打开位置</button>`);
+        btns.push(`<button class="btn" data-reveal-id="${encodeURIComponent(it.id)}">位置</button>`);
       }
       btns.push(`<button class="btn danger-ghost" data-del-id="${encodeURIComponent(it.id)}">移除</button>`);
 
@@ -183,8 +212,9 @@
                 <div class="item-name" title="${escapeHtml(it.localPath || it.name)}">${escapeHtml(it.name)}</div>
                 <div class="item-meta">
                   ${dirBadge}
-                  <span>${metaExtra}</span>
-                  <span>${formatTime(it.createdAt)}</span>
+                  ${pickedBadge}
+                  <span class="mono">${metaExtra}</span>
+                  <span class="mono">${formatTime(it.createdAt)}</span>
                 </div>
               </div>
             </div>
@@ -196,13 +226,24 @@
     }).join('');
   }
 
-  function applyConfig(cfg) {
-    if (!cfg) return;
-    state.config = cfg;
-    els.recvDirPreview.textContent = `接收目录：${cfg.receiveDir}`;
-    els.cfgRecvDir.value = cfg.receiveDir || '';
-    els.cfgPort.value = cfg.port || 18899;
-    els.cfgHdcPath.value = cfg.hdcPath || '';
+  function applyConfig(cfg, integrations) {
+    if (cfg) {
+      state.config = cfg;
+      els.recvDirPreview.textContent = `接收目录：${cfg.receiveDir}`;
+      els.cfgRecvDir.value = cfg.receiveDir || '';
+      els.cfgPort.value = cfg.port || 18899;
+      els.cfgHdcPath.value = cfg.hdcPath || '';
+      els.prefAutoCopyPhone.checked = !!cfg.autoCopyFromPhone;
+      els.prefAutoSyncPC.checked = !!cfg.autoSyncPCClipboard;
+      els.prefMinimizeTray.checked = !!cfg.minimizeToTray;
+      els.prefNotify.checked = !!cfg.notifyOnReceive;
+      els.autoClipBtn.classList.toggle('active', !!cfg.autoSyncPCClipboard);
+    }
+    if (integrations) {
+      state.integrations = integrations;
+      els.intSendTo.checked = !!integrations.sendTo;
+      els.intAutoStart.checked = !!integrations.autoStart;
+    }
   }
 
   async function loadInitial() {
@@ -212,10 +253,11 @@
       els.serverErrorBanner.hidden = false;
       els.serverErrorBanner.textContent = `本地端口启动失败：${snap.serverError}（可在设置中更换端口并重启）`;
     }
+    applyMiniMode(snap.miniMode);
     renderUSB(snap.usb);
     state.items = Array.isArray(snap.items) ? snap.items : [];
     (snap.uploads || []).forEach((u) => state.uploads.set(u.uploadId, u));
-    applyConfig(snap.config);
+    applyConfig(snap.config, snap.integrations);
     renderUploads();
     renderItems();
   }
@@ -226,9 +268,17 @@
         if (!evt) return;
         if (evt.type === 'usb_status' && evt.usb) {
           renderUSB(evt.usb);
+        } else if (evt.type === 'mini_mode' && typeof evt.miniMode === 'boolean') {
+          applyMiniMode(evt.miniMode);
         } else if (evt.type === 'item_added' && evt.item) {
           if (!state.items.some((x) => x.id === evt.item.id)) {
             state.items.unshift(evt.item);
+            renderItems();
+          }
+        } else if (evt.type === 'item_updated' && evt.item) {
+          const idx = state.items.findIndex((x) => x.id === evt.item.id);
+          if (idx >= 0) {
+            state.items[idx] = evt.item;
             renderItems();
           }
         } else if (evt.type === 'item_deleted') {
@@ -249,7 +299,6 @@
     }
   }
 
-  // Modal helpers
   document.addEventListener('click', (ev) => {
     const closeId = ev.target.closest('[data-close]')?.dataset.close;
     if (closeId) {
@@ -261,21 +310,43 @@
     els.guideModal.hidden = false;
   });
 
-  els.settingsBtn.addEventListener('click', () => {
-    if (state.config) applyConfig(state.config);
+  els.settingsBtn.addEventListener('click', async () => {
+    if (api()) {
+      const ints = await api().GetSystemIntegrations();
+      applyConfig(state.config, ints);
+    }
     els.settingsModal.hidden = false;
   });
 
   els.copyUrlBtn.addEventListener('click', async () => {
     if (!api()) return;
-    await api().CopyText(els.phoneUrlText.textContent);
-    showToast('已复制手机端地址：' + els.phoneUrlText.textContent);
+    const url = (state.usb && state.usb.phoneUrl) || 'http://127.0.0.1:18899';
+    await api().CopyText(url);
+    showToast('已复制手机端地址：' + url);
+  });
+
+  els.autoClipBtn.addEventListener('click', async () => {
+    if (!api() || !state.config) return;
+    const next = !state.config.autoSyncPCClipboard;
+    const updated = await api().UpdatePreferences(
+      state.config.autoCopyFromPhone,
+      next,
+      state.config.minimizeToTray,
+      state.config.notifyOnReceive
+    );
+    applyConfig(updated, null);
+    showToast(next ? '已开启：自动接管电脑 Ctrl+C' : '已关闭自动接管复制');
+  });
+
+  els.miniModeBtn.addEventListener('click', async () => {
+    if (!api()) return;
+    await api().ToggleMiniMode(!state.miniMode);
   });
 
   els.reconnectBtn.addEventListener('click', async () => {
     if (!api()) return;
     await api().ReconnectUSB();
-    showToast('正在重新检测 USB 连接...');
+    showToast('正在重新检测 USB 通道...');
   });
 
   els.openDirBtn.addEventListener('click', async () => {
@@ -286,13 +357,23 @@
   els.pickFilesBtn.addEventListener('click', async () => {
     if (!api()) return;
     const items = await api().PickFiles();
-    if (items && items.length) showToast(`已添加 ${items.length} 个文件`);
+    if (items && items.length) showToast(`已放入中转站（${items.length} 个文件）`);
   });
 
   els.pickFolderBtn.addEventListener('click', async () => {
     if (!api()) return;
     const item = await api().PickFolder();
-    if (item) showToast(`已添加文件夹：${item.name}`);
+    if (item) showToast(`已放入文件夹：${item.name}`);
+  });
+
+  els.pasteClipBtn.addEventListener('click', async () => {
+    if (!api()) return;
+    try {
+      const msg = await api().PasteClipboardNow();
+      showToast(msg || '已放入剪贴板内容');
+    } catch (e) {
+      showToast(String(e));
+    }
   });
 
   async function sendTextNow() {
@@ -304,7 +385,7 @@
     }
     await api().SendText(text);
     els.textBox.value = '';
-    showToast('已添加到中转站');
+    showToast('已发入中转站');
   }
 
   els.sendTextBtn.addEventListener('click', sendTextNow);
@@ -315,7 +396,6 @@
     }
   });
 
-  // Support Ctrl+V pasting screenshots anywhere in the desktop window
   document.addEventListener('paste', async (ev) => {
     if (!api() || !ev.clipboardData) return;
     const items = ev.clipboardData.items || [];
@@ -327,7 +407,7 @@
         const reader = new FileReader();
         reader.onload = async () => {
           await api().SendClipboardImage('clipboard.png', blob.type, String(reader.result));
-          showToast('已粘贴截图并添加到中转站');
+          showToast('已粘贴截图并放入中转站');
         };
         reader.readAsDataURL(blob);
         return;
@@ -347,7 +427,7 @@
   els.clearBtn.addEventListener('click', async () => {
     if (!api()) return;
     await api().ClearHistory();
-    showToast('已清空列表（磁盘文件不会被删除）');
+    showToast('已清空记录（磁盘文件不会被删除）');
   });
 
   els.itemList.addEventListener('click', async (ev) => {
@@ -392,12 +472,47 @@
     }
   });
 
+  els.intSendTo.addEventListener('change', async () => {
+    if (!api()) return;
+    try {
+      const ints = await api().ToggleSendToIntegration(els.intSendTo.checked);
+      applyConfig(null, ints);
+      showToast(ints.sendTo ? '已添加到右键「发送到」菜单' : '已移除右键菜单快捷方式');
+    } catch (e) {
+      els.intSendTo.checked = !els.intSendTo.checked;
+      showToast('更新右键菜单失败: ' + e);
+    }
+  });
+
+  els.intAutoStart.addEventListener('change', async () => {
+    if (!api()) return;
+    try {
+      const ints = await api().ToggleAutoStartIntegration(els.intAutoStart.checked);
+      applyConfig(null, ints);
+      showToast(ints.autoStart ? '已开启开机静默自启' : '已关闭开机自启');
+    } catch (e) {
+      els.intAutoStart.checked = !els.intAutoStart.checked;
+      showToast('更新开机自启失败: ' + e);
+    }
+  });
+
+  els.quitAppBtn.addEventListener('click', async () => {
+    if (!api()) return;
+    await api().QuitApp();
+  });
+
   els.saveSettingsBtn.addEventListener('click', async () => {
     if (!api()) return;
     const port = parseInt(els.cfgPort.value, 10) || 18899;
     const hdcPath = els.cfgHdcPath.value.trim();
-    const updated = await api().UpdateConfig(port, hdcPath);
-    applyConfig(updated);
+    let updated = await api().UpdateConfig(port, hdcPath);
+    updated = await api().UpdatePreferences(
+      els.prefAutoCopyPhone.checked,
+      els.prefAutoSyncPC.checked,
+      els.prefMinimizeTray.checked,
+      els.prefNotify.checked
+    );
+    applyConfig(updated, null);
     els.settingsModal.hidden = true;
     showToast('设置已保存');
   });

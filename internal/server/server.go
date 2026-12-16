@@ -86,8 +86,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/v1/uploads/{uploadId}/chunks/{index}", s.handleUploadChunk)
 	mux.HandleFunc("POST /api/v1/uploads/{uploadId}/complete", s.handleCompleteUpload)
 	mux.HandleFunc("DELETE /api/v1/uploads/{uploadId}", s.handleCancelUpload)
+	mux.HandleFunc("GET /api/v1/items/batch-download", s.handleBatchDownload)
 	mux.HandleFunc("GET /api/v1/items/{id}/download", s.handleDownloadItem)
 	mux.HandleFunc("GET /api/v1/items/{id}/preview", s.handlePreviewItem)
+	mux.HandleFunc("POST /api/v1/items/{id}/picked", s.handleMarkPicked)
 	mux.HandleFunc("DELETE /api/v1/items/{id}", s.handleDeleteItem)
 
 	if s.mobileFS != nil {
@@ -272,6 +274,49 @@ func (s *Server) handleCancelUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleMarkPicked(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	it, ok := s.store.MarkPicked(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "记录不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, it.PublicCopy())
+}
+
+func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
+	var targets []store.Item
+	if rawIDs := strings.TrimSpace(r.URL.Query().Get("ids")); rawIDs != "" {
+		for _, id := range strings.Split(rawIDs, ",") {
+			if it, ok := s.store.GetItem(strings.TrimSpace(id)); ok && it.LocalPath != "" {
+				targets = append(targets, it)
+			}
+		}
+	} else {
+		targets = s.store.PendingPCToPhoneFiles()
+	}
+	if len(targets) == 0 {
+		writeError(w, http.StatusNotFound, "暂无待取文件")
+		return
+	}
+
+	zipName := fmt.Sprintf("Kuaichuan_批量打包_%s.zip", time.Now().Format("20060102_150405"))
+	setContentDisposition(w, "attachment", zipName)
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Cache-Control", "no-store")
+	if err := store.StreamBatchZip(w, targets); err != nil {
+		return
+	}
+
+	ids := make([]string, 0, len(targets))
+	for _, it := range targets {
+		if it.Direction == store.DirPCToPhone {
+			ids = append(ids, it.ID)
+		}
+	}
+	s.store.MarkMultiplePicked(ids)
+}
+
 func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	it, ok := s.store.GetItem(id)
@@ -285,6 +330,9 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = io.WriteString(w, it.Text)
+		if it.Direction == store.DirPCToPhone {
+			s.store.MarkPicked(id)
+		}
 		return
 	}
 
@@ -292,7 +340,9 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		setContentDisposition(w, "attachment", it.Name+".zip")
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = store.StreamFolderZip(w, it.LocalPath)
+		if err := store.StreamFolderZip(w, it.LocalPath); err == nil && it.Direction == store.DirPCToPhone {
+			s.store.MarkPicked(id)
+		}
 		return
 	}
 
@@ -313,6 +363,11 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.ServeContent(w, r, it.Name, fi.ModTime(), f)
+
+	rangeHdr := r.Header.Get("Range")
+	if it.Direction == store.DirPCToPhone && (rangeHdr == "" || strings.HasPrefix(rangeHdr, "bytes=0-")) {
+		s.store.MarkPicked(id)
+	}
 }
 
 func (s *Server) handlePreviewItem(w http.ResponseWriter, r *http.Request) {

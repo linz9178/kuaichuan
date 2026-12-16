@@ -10,23 +10,27 @@ func TestLoadSaveAndEnsureReceiveDir(t *testing.T) {
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "sub", "config.json")
 
-	// Missing file returns defaults without error.
+	// Missing file returns v2 defaults without error.
 	cfg, err := Load(cfgPath)
 	if err != nil {
 		t.Fatalf("Load missing file failed: %v", err)
 	}
-	if cfg.Port != DefaultPort || cfg.ChunkSizeMB != DefaultChunkSizeMB {
+	if cfg.Port != DefaultPort || cfg.ChunkSizeMB != DefaultChunkSizeMB || !cfg.MinimizeToTray || !cfg.AutoCopyFromPhone || !cfg.NotifyOnReceive {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
 
-	// Out-of-range values normalize cleanly.
+	// Out-of-range values normalize cleanly, while explicit false booleans in v2 persist.
 	recvDir := filepath.Join(tmp, "recv")
 	custom := Config{
-		Port:         80,
-		ReceiveDir:   recvDir,
-		HDCPath:      `C:\tools\hdc.exe`,
-		ChunkSizeMB:  99,
-		AutoCopyText: true,
+		Version:             CurrentVersion,
+		Port:                80,
+		ReceiveDir:          recvDir,
+		HDCPath:             `C:\tools\hdc.exe`,
+		ChunkSizeMB:         99,
+		AutoCopyFromPhone:   false,
+		AutoSyncPCClipboard: true,
+		MinimizeToTray:      false,
+		NotifyOnReceive:     false,
 	}
 	if err := Save(cfgPath, custom); err != nil {
 		t.Fatalf("Save failed: %v", err)
@@ -39,7 +43,8 @@ func TestLoadSaveAndEnsureReceiveDir(t *testing.T) {
 	if loaded.Port != DefaultPort || loaded.ChunkSizeMB != DefaultChunkSizeMB {
 		t.Fatalf("expected normalized port/chunk, got %+v", loaded)
 	}
-	if loaded.ReceiveDir != recvDir || loaded.HDCPath != `C:\tools\hdc.exe` || !loaded.AutoCopyText {
+	if loaded.ReceiveDir != recvDir || loaded.HDCPath != `C:\tools\hdc.exe` ||
+		loaded.AutoCopyFromPhone || !loaded.AutoSyncPCClipboard || loaded.MinimizeToTray || loaded.NotifyOnReceive {
 		t.Fatalf("loaded mismatch: %+v", loaded)
 	}
 

@@ -152,4 +152,43 @@ func TestServerFullFlow(t *testing.T) {
 	if err != nil || len(zr.File) != 1 || zr.File[0].Name != "notes.txt" {
 		t.Fatalf("invalid streamed zip: err=%v files=%v", err, zr)
 	}
+
+	// Folder download should have marked it picked.
+	updatedFolder, ok := st.GetItem(folderItem.ID)
+	if !ok || !updatedFolder.Picked {
+		t.Fatalf("expected folder item marked picked after download")
+	}
+
+	// 5. Batch download pending PC->Phone items + picked endpoint.
+	extraFile := filepath.Join(t.TempDir(), "清单.txt")
+	if err := os.WriteFile(extraFile, []byte("batch-item"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extraItem, err := st.AddLocalPath(extraFile, store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	textPC, err := st.AddText("待取文本", store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pickResp, err := http.Post(ts.URL+"/api/v1/items/"+textPC.ID+"/picked", "application/json", nil)
+	if err != nil || pickResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST picked failed: %v", err)
+	}
+	pickResp.Body.Close()
+
+	batchResp, err := http.Get(ts.URL + "/api/v1/items/batch-download")
+	if err != nil || batchResp.StatusCode != http.StatusOK {
+		t.Fatalf("batch-download failed: %v", err)
+	}
+	batchBytes, _ := io.ReadAll(batchResp.Body)
+	batchResp.Body.Close()
+	bzr, err := zip.NewReader(bytes.NewReader(batchBytes), int64(len(batchBytes)))
+	if err != nil || len(bzr.File) != 1 || bzr.File[0].Name != "清单.txt" {
+		t.Fatalf("unexpected batch zip contents: err=%v files=%v", err, bzr)
+	}
+	if afterExtra, _ := st.GetItem(extraItem.ID); !afterExtra.Picked {
+		t.Fatalf("expected extraItem marked picked after batch-download")
+	}
 }

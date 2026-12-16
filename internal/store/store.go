@@ -42,17 +42,19 @@ const (
 
 // Item represents a file, folder, text snippet, or clipboard image in the relay list.
 type Item struct {
-	ID        string    `json:"id"`
-	Kind      string    `json:"kind"`
-	Direction string    `json:"direction"`
-	Name      string    `json:"name"`
-	Size      int64     `json:"size"`
-	FileCount int       `json:"fileCount,omitempty"`
-	MimeType  string    `json:"mimeType,omitempty"`
-	Text      string    `json:"text,omitempty"`
-	LocalPath string    `json:"localPath,omitempty"`
-	SHA256    string    `json:"sha256,omitempty"`
-	CreatedAt time.Time `json:"createdAt"`
+	ID        string     `json:"id"`
+	Kind      string     `json:"kind"`
+	Direction string     `json:"direction"`
+	Name      string     `json:"name"`
+	Size      int64      `json:"size"`
+	FileCount int        `json:"fileCount,omitempty"`
+	MimeType  string     `json:"mimeType,omitempty"`
+	Text      string     `json:"text,omitempty"`
+	LocalPath string     `json:"localPath,omitempty"`
+	SHA256    string     `json:"sha256,omitempty"`
+	Picked    bool       `json:"picked"`
+	PickedAt  *time.Time `json:"pickedAt,omitempty"`
+	CreatedAt time.Time  `json:"createdAt"`
 }
 
 // PublicCopy strips local filesystem path details before exposing to the mobile API.
@@ -402,6 +404,77 @@ func (s *Store) ClearItems() {
 	s.saveItemsLocked()
 	s.mu.Unlock()
 	s.emit(Event{Type: "items_cleared"})
+}
+
+// MarkPicked marks a single item as picked up by the receiving device and emits item_updated.
+func (s *Store) MarkPicked(id string) (Item, bool) {
+	s.mu.Lock()
+	var updated Item
+	found := false
+	for i := range s.items {
+		if s.items[i].ID == id {
+			now := time.Now()
+			if !s.items[i].Picked {
+				s.items[i].Picked = true
+				s.items[i].PickedAt = &now
+				s.saveItemsLocked()
+			}
+			updated = s.items[i]
+			found = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if found {
+		s.emit(Event{Type: "item_updated", Item: &updated})
+	}
+	return updated, found
+}
+
+// MarkMultiplePicked marks multiple items as picked up in one pass.
+func (s *Store) MarkMultiplePicked(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	idSet := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		idSet[id] = struct{}{}
+	}
+	now := time.Now()
+	var updatedList []Item
+
+	s.mu.Lock()
+	changed := false
+	for i := range s.items {
+		if _, ok := idSet[s.items[i].ID]; ok && !s.items[i].Picked {
+			s.items[i].Picked = true
+			s.items[i].PickedAt = &now
+			updatedList = append(updatedList, s.items[i])
+			changed = true
+		}
+	}
+	if changed {
+		s.saveItemsLocked()
+	}
+	s.mu.Unlock()
+
+	for i := range updatedList {
+		it := updatedList[i]
+		s.emit(Event{Type: "item_updated", Item: &it})
+	}
+}
+
+// PendingPCToPhoneFiles returns all unpicked pc_to_phone file, image, and folder items.
+func (s *Store) PendingPCToPhoneFiles() []Item {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Item
+	for _, it := range s.items {
+		if it.Direction == DirPCToPhone && !it.Picked && (it.Kind == KindFile || it.Kind == KindImage || it.Kind == KindFolder) {
+			out = append(out, it)
+		}
+	}
+	return out
 }
 
 // InitUpload creates or resumes a chunked upload session for a file sent from the phone.

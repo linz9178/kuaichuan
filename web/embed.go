@@ -25,3 +25,12 @@ func MobileFS() fs.FS {
 	}
 	return sub
 }
+
+// TrayIconPNG returns the embedded PNG icon bytes for the Windows system tray.
+func TrayIconPNG() []byte {
+	data, err := assets.ReadFile("mobile/icon-192.png")
+	if err != nil {
+		return nil
+	}
+	return data
+}

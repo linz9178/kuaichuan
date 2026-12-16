@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0A59F7" />
+  <meta name="theme-color" content="#FAF9F5" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <title>USB 快传 · 手机端</title>
   <link rel="manifest" href="/manifest.json" />
@@ -12,84 +12,119 @@
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <header class="topbar">
+  <div class="ambient-layer" aria-hidden="true">
+    <div class="ambient-orb orb-terracotta"></div>
+    <div class="ambient-orb orb-sage"></div>
+  </div>
+
+  <header class="topbar glass-surface">
     <div class="brand">
       <img class="brand-icon" src="/icon.svg" alt="icon" />
-      <div>
+      <div class="brand-copy">
         <div class="brand-title">USB 快传</div>
-        <div class="brand-sub" id="deviceInfo">纯有线中转 · 零网络</div>
+        <div class="brand-sub mono" id="deviceInfo">纯 USB 有线 · 零网络</div>
       </div>
     </div>
     <div class="status-pill" id="connPill">
       <span class="dot"></span>
-      <span id="connText">连接中...</span>
+      <span id="connText">连接中</span>
     </div>
   </header>
 
   <main class="container">
-    <section class="pwa-tip" id="pwaTip" hidden>
+    <section class="pwa-tip glass-surface" id="pwaTip" hidden>
       <div class="pwa-tip-text">
-        <strong>添加到手机桌面：</strong>在华为浏览器点右下角菜单「添加至桌面 / 添加书签」，以后插线点图标秒开！
+        <strong>添加到桌面当小程序：</strong>点击华为浏览器菜单「添加至桌面 / 添加书签」，以后插上数据线点图标即可秒开。
       </div>
-      <button class="icon-btn" id="dismissTipBtn" aria-label="关闭">✕</button>
+      <button class="icon-btn" id="dismissTipBtn" aria-label="关闭">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
     </section>
 
-    <section class="card send-card">
+    <section class="card glass-surface send-card">
       <div class="card-head">
         <h2>发给电脑</h2>
-        <span class="badge-soft" id="recvDirHint">USB 直传</span>
+        <span class="badge-soft">断点续传 · 原图直发</span>
       </div>
 
       <div class="pick-grid">
         <label class="pick-btn primary">
           <input id="fileInput" type="file" multiple hidden />
-          <span class="pick-emoji">📤</span>
-          <span class="pick-label">传文件 / 大视频</span>
-          <span class="pick-desc">支持多选与断点续传</span>
+          <svg class="pick-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4"/>
+            <path d="M7 9l5-5 5 5"/>
+            <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+          </svg>
+          <span class="pick-label">传文件 / 视频</span>
+          <span class="pick-desc">多选并发分片</span>
         </label>
-        <label class="pick-btn secondary">
+
+        <label class="pick-btn ink">
           <input id="mediaInput" type="file" accept="image/*,video/*" multiple hidden />
-          <span class="pick-emoji">🖼️</span>
+          <svg class="pick-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="16" rx="2.5"/>
+            <circle cx="8.5" cy="9.5" r="1.5"/>
+            <path d="M21 15l-4.5-4.5a1.5 1.5 0 0 0-2.1 0L7 18"/>
+          </svg>
           <span class="pick-label">传照片 / 图库</span>
-          <span class="pick-desc">原图直传不压缩</span>
+          <span class="pick-desc">原图无损直传</span>
         </label>
+
+        <button class="pick-btn glass-btn" id="quickPasteBtn" type="button">
+          <svg class="pick-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="8" y="4" width="8" height="4" rx="1"/>
+            <path d="M8 6H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-2"/>
+          </svg>
+          <span class="pick-label">粘贴并秒发</span>
+          <span class="pick-desc">剪贴板发电脑</span>
+        </button>
       </div>
 
       <div id="uploadList" class="upload-list"></div>
 
       <div class="text-send">
-        <textarea id="textInput" rows="2" placeholder="输入或粘贴文字，秒发到电脑端..."></textarea>
-        <button id="sendTextBtn" class="btn-send">发送文字</button>
+        <textarea id="textInput" rows="2" placeholder="输入或粘贴文字，秒发到电脑剪贴板..."></textarea>
+        <button id="sendTextBtn" class="btn-send" type="button">发送</button>
       </div>
     </section>
 
-    <section class="card list-card">
+    <section class="card glass-surface list-card">
       <div class="card-head">
-        <h2>中转站</h2>
-        <button id="refreshBtn" class="btn-ghost">刷新</button>
+        <h2>中转篮子</h2>
+        <button id="refreshBtn" class="btn-ghost" type="button">刷新</button>
       </div>
 
       <div class="filter-tabs" id="filterTabs">
         <button class="tab active" data-filter="all">全部</button>
+        <button class="tab" data-filter="pending" id="pendingTabBtn">待取</button>
         <button class="tab" data-filter="pc_to_phone">电脑发来</button>
         <button class="tab" data-filter="phone_to_pc">手机发出</button>
       </div>
 
       <div id="itemList" class="item-list">
-        <div class="empty-state">暂无传输记录，电脑拖入文件或上面点选文件即可开始</div>
+        <div class="empty-state">中转篮子空空的，电脑拖入文件或上方选择文件即可互传</div>
       </div>
     </section>
   </main>
+
+  <!-- Floating Liquid Glass Batch Download Bar -->
+  <div class="batch-bar glass-strong" id="batchBar" hidden>
+    <div class="batch-info">
+      <div class="batch-title" id="batchTitle">有 2 项待取文件</div>
+      <div class="batch-sub mono" id="batchSub">点击一次流式打包带走</div>
+    </div>
+    <a id="batchDownloadLink" class="btn-primary-sm" href="/api/v1/items/batch-download" download>打包带走 (.zip)</a>
+  </div>
 
   <div class="lightbox" id="lightbox" hidden>
     <img id="lightboxImg" alt="预览" />
     <div class="lightbox-actions">
       <a id="lightboxDownload" class="btn-primary-sm" download>保存原图</a>
-      <button id="lightboxClose" class="btn-ghost-light">关闭</button>
+      <button id="lightboxClose" class="btn-ghost-light" type="button">关闭</button>
     </div>
   </div>
 
-  <div class="toast" id="toast" hidden></div>
+  <div class="toast glass-strong" id="toast" hidden></div>
 
   <script src="/app.js"></script>
 </body>

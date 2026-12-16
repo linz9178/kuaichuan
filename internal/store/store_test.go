@@ -180,3 +180,69 @@ func TestStreamFolderZipAndPersistence(t *testing.T) {
 		t.Fatalf("source folder outside receiveDir must NEVER be deleted: %v", err)
 	}
 }
+
+func TestMarkPickedAndStreamBatchZip(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	workDir := t.TempDir()
+	f1 := filepath.Join(workDir, "报告.txt")
+	if err := os.WriteFile(f1, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(workDir, "图集")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "a.bin"), []byte{9, 8, 7}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	it1, err := st.AddLocalPath(f1, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it2, err := st.AddLocalPath(sub, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itText, err := st.AddText("纯文本", DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pending := st.PendingPCToPhoneFiles()
+	if len(pending) != 2 {
+		t.Fatalf("expected 2 pending file/folder items, got %d", len(pending))
+	}
+
+	var buf bytes.Buffer
+	if err := StreamBatchZip(&buf, pending); err != nil {
+		t.Fatalf("StreamBatchZip failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader failed: %v", err)
+	}
+	got := map[string]bool{}
+	for _, f := range zr.File {
+		got[f.Name] = true
+	}
+	if !got["报告.txt"] || !got["图集/a.bin"] {
+		t.Fatalf("unexpected batch zip entries: %+v", got)
+	}
+
+	st.MarkMultiplePicked([]string{it1.ID, it2.ID})
+	if len(st.PendingPCToPhoneFiles()) != 0 {
+		t.Fatalf("expected 0 pending files after MarkMultiplePicked")
+	}
+
+	updatedText, ok := st.MarkPicked(itText.ID)
+	if !ok || !updatedText.Picked || updatedText.PickedAt == nil {
+		t.Fatalf("expected text item marked picked, got %+v ok=%v", updatedText, ok)
+	}
+}
