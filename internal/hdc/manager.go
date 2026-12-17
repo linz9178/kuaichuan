@@ -56,7 +56,7 @@ type DeviceSummary struct {
 // Status describes the live 3-engine (HDC + ADB + iOS/USB-Net) USB and auto-port state.
 type Status struct {
 	State            string          `json:"state"`
-	Engine           string          `json:"engine,omitempty"` // "hdc", "adb", "ios_usb", "usb_net", "hdc+adb", "multi"
+	Engine           string          `json:"engine,omitempty"` // "hdc", "adb", "ios_usb", "usb_net", "usb_setup", "hdc+adb", "multi"
 	HDCPath          string          `json:"hdcPath"`
 	HDCVersion       string          `json:"hdcVersion"`
 	ADBPath          string          `json:"adbPath,omitempty"`
@@ -71,6 +71,8 @@ type Status struct {
 	PhoneURLs        []PhoneEndpoint `json:"phoneUrls,omitempty"`
 	CanAutoOpen      bool            `json:"canAutoOpen"`
 	AppleUSBDetected bool            `json:"appleUsbDetected,omitempty"`
+	PhoneUSBDetected bool            `json:"phoneUsbDetected,omitempty"`
+	PhoneUSBName     string          `json:"phoneUsbName,omitempty"`
 	USBNetIPs        []string        `json:"usbNetIps,omitempty"`
 	Message          string          `json:"message"`
 	Devices          []DeviceSummary `json:"devices,omitempty"`
@@ -94,7 +96,7 @@ type Manager struct {
 	onChange           func(Status)
 	findHDCFn          func(string) string
 	findADBFn          func(string) string
-	detectUSBNetFn     func() ([]USBNetAdapter, bool)
+	detectUSBNetFn     func() USBProbeResult
 
 	status           Status
 	startedHDC       bool
@@ -151,7 +153,7 @@ func NewDualManagerWithRunner(port int, hdcOverride, adbOverride string, runner 
 		onChange:           onChange,
 		findHDCFn:          FindHDC,
 		findADBFn:          FindADB,
-		detectUSBNetFn:     func() ([]USBNetAdapter, bool) { return nil, false },
+		detectUSBNetFn:     func() USBProbeResult { return USBProbeResult{} },
 		hdcOSCache:         make(map[string]string),
 		adbInfoCache:       make(map[string]string),
 		activeHDCTunnels:   make(map[string]tunnelBinding),
@@ -169,11 +171,11 @@ func NewDualManagerWithRunner(port int, hdcOverride, adbOverride string, runner 
 	}
 }
 
-// SetUSBNetDetector overrides the USB-Net / Apple USB detector (used by tests).
-func (m *Manager) SetUSBNetDetector(fn func() ([]USBNetAdapter, bool)) {
+// SetUSBNetDetector overrides the USB-Net / physical USB phone detector (used by tests).
+func (m *Manager) SetUSBNetDetector(fn func() USBProbeResult) {
 	m.mu.Lock()
 	if fn == nil {
-		m.detectUSBNetFn = func() ([]USBNetAdapter, bool) { return nil, false }
+		m.detectUSBNetFn = func() USBProbeResult { return USBProbeResult{} }
 	} else {
 		m.detectUSBNetFn = fn
 	}
@@ -293,6 +295,7 @@ func (m *Manager) Start(ctx context.Context) {
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		m.quickUSBNetPass()
 		m.poll(ctx)
 
 		ticker := time.NewTicker(2500 * time.Millisecond)
@@ -311,6 +314,25 @@ func (m *Manager) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// quickUSBNetPass surfaces already-connected iOS/USB-Net phones immediately (<5ms) while adb/hdc warm up.
+func (m *Manager) quickUSBNetPass() {
+	m.mu.RLock()
+	detect := m.detectUSBNetFn
+	pcPort := m.port
+	prefPhonePort := m.preferredPhonePort
+	autoPort := m.autoPort
+	m.mu.RUnlock()
+	if detect == nil {
+		return
+	}
+	probe := detect()
+	if len(probe.Adapters) == 0 {
+		return
+	}
+	usbNetDevs, usbNetIPs := buildUSBNetDevices(probe.Adapters, pcPort)
+	m.setStatus(m.buildAggregateStatus("", "", pcPort, prefPhonePort, autoPort, probe, usbNetIPs, usbNetDevs, ""))
 }
 
 // OpenURLOnPhones opens the live Kuaichuan web URL directly in the browser on all connected ADB / HDC phones.
@@ -427,14 +449,14 @@ func (m *Manager) poll(ctx context.Context) {
 	adbPath := findADB(adbOverride)
 
 	var (
-		wg            sync.WaitGroup
-		hdcDevs       []DeviceSummary
-		adbDevs       []DeviceSummary
-		usbNetDevs    []DeviceSummary
-		usbNetIPs     []string
-		appleDetected bool
-		hdcErrMsg     string
-		adbErrMsg     string
+		wg         sync.WaitGroup
+		hdcDevs    []DeviceSummary
+		adbDevs    []DeviceSummary
+		usbNetDevs []DeviceSummary
+		usbNetIPs  []string
+		probe      USBProbeResult
+		hdcErrMsg  string
+		adbErrMsg  string
 	)
 
 	if hdcPath != "" {
@@ -455,29 +477,8 @@ func (m *Manager) poll(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			adapters, applePresent := detectUSBNet()
-			appleDetected = applePresent
-			for _, ad := range adapters {
-				usbNetIPs = append(usbNetIPs, ad.IPv4)
-				label := ad.Description
-				if ad.Kind == "ios_usb" {
-					label = fmt.Sprintf("iPhone / iPad USB (%s)", ad.IPv4)
-				} else if label != "" {
-					label = fmt.Sprintf("%s (%s)", label, ad.IPv4)
-				} else {
-					label = fmt.Sprintf("USB 网卡直连 (%s)", ad.IPv4)
-				}
-				usbNetDevs = append(usbNetDevs, DeviceSummary{
-					Serial:       ad.ID,
-					Engine:       ad.Kind,
-					Model:        ad.Name,
-					OSVersion:    label,
-					PhoneURL:     fmt.Sprintf("http://%s:%d", ad.IPv4, pcPort),
-					CanAutoOpen:  false,
-					State:        "connected",
-					TunnelActive: true,
-				})
-			}
+			probe = detectUSBNet()
+			usbNetDevs, usbNetIPs = buildUSBNetDevices(probe.Adapters, pcPort)
 		}()
 	}
 	wg.Wait()
@@ -491,7 +492,34 @@ func (m *Manager) poll(ctx context.Context) {
 		lastErrMsg = adbErrMsg
 	}
 
-	m.setStatus(m.buildAggregateStatus(hdcPath, adbPath, pcPort, prefPhonePort, autoPort, appleDetected, usbNetIPs, devices, lastErrMsg))
+	m.setStatus(m.buildAggregateStatus(hdcPath, adbPath, pcPort, prefPhonePort, autoPort, probe, usbNetIPs, devices, lastErrMsg))
+}
+
+func buildUSBNetDevices(adapters []USBNetAdapter, pcPort int) ([]DeviceSummary, []string) {
+	var devs []DeviceSummary
+	var ips []string
+	for _, ad := range adapters {
+		ips = append(ips, ad.IPv4)
+		label := ad.Description
+		if ad.Kind == "ios_usb" {
+			label = fmt.Sprintf("iPhone / iPad USB (%s)", ad.IPv4)
+		} else if label != "" {
+			label = fmt.Sprintf("%s (%s)", label, ad.IPv4)
+		} else {
+			label = fmt.Sprintf("USB 网卡直连 (%s)", ad.IPv4)
+		}
+		devs = append(devs, DeviceSummary{
+			Serial:       ad.ID,
+			Engine:       ad.Kind,
+			Model:        ad.Name,
+			OSVersion:    label,
+			PhoneURL:     fmt.Sprintf("http://%s:%d", ad.IPv4, pcPort),
+			CanAutoOpen:  false,
+			State:        "connected",
+			TunnelActive: true,
+		})
+	}
+	return devs, ips
 }
 
 func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhonePort int) ([]DeviceSummary, string) {
@@ -708,7 +736,7 @@ func (m *Manager) buildAggregateStatus(
 	hdcPath, adbPath string,
 	pcPort, prefPhonePort int,
 	autoPort bool,
-	appleDetected bool,
+	probe USBProbeResult,
 	usbNetIPs []string,
 	devices []DeviceSummary,
 	lastErr string,
@@ -723,7 +751,9 @@ func (m *Manager) buildAggregateStatus(
 		PhonePort:        prefPhonePort,
 		AutoPort:         autoPort,
 		PhoneURL:         defaultPhoneURL,
-		AppleUSBDetected: appleDetected,
+		AppleUSBDetected: probe.AppleUSB,
+		PhoneUSBDetected: probe.PhoneUSB,
+		PhoneUSBName:     probe.PhoneName,
 		USBNetIPs:        usbNetIPs,
 		Devices:          devices,
 	}
@@ -832,11 +862,27 @@ func (m *Manager) buildAggregateStatus(
 		return base
 	}
 
-	if appleDetected {
+	if probe.AppleUSB {
 		base.State = StateNeedsSetup
 		base.Engine = "ios_usb"
 		base.OSVersion = "检测到 iPhone / iPad"
 		base.Message = "请在 iPhone 打开「设置 → 个人热点 → 允许其他人加入」（电脑需已安装 Apple 设备 / iTunes 驱动），开启后自动免配直连"
+		return base
+	}
+
+	if probe.PhoneUSB {
+		base.State = StateNeedsSetup
+		base.Engine = "usb_setup"
+		if probe.PhoneName != "" {
+			base.OSVersion = fmt.Sprintf("已插线：%s · 待开调试", probe.PhoneName)
+		} else {
+			base.OSVersion = "已插线 · 待开启 USB 调试"
+		}
+		if probe.HasHDBOnly {
+			base.Message = "手机已插线，但当前仅开启了 HDB / 传输文件，未开启「USB 调试」（建议同时打开「仅充电模式下允许 ADB 调试」）；或在手机开启「USB 网络共享」免调试直连"
+		} else {
+			base.Message = "手机已插线，但尚未开启「USB 调试」（或需同时开启「仅充电模式下允许 ADB 调试」）；也可在手机打开「USB 网络共享」免调试直连"
+		}
 		return base
 	}
 
@@ -1059,6 +1105,8 @@ func (m *Manager) setStatus(next Status) {
 		prev.PhoneURL != next.PhoneURL ||
 		prev.CanAutoOpen != next.CanAutoOpen ||
 		prev.AppleUSBDetected != next.AppleUSBDetected ||
+		prev.PhoneUSBDetected != next.PhoneUSBDetected ||
+		prev.PhoneUSBName != next.PhoneUSBName ||
 		prev.TunnelActive != next.TunnelActive ||
 		prev.Message != next.Message ||
 		len(prev.Devices) != len(next.Devices) ||

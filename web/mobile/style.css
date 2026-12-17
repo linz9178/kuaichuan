@@ -195,6 +195,53 @@ body {
   gap: var(--s-3);
 }
 
+.offline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding: var(--s-3);
+  border-radius: var(--r-md);
+  background: var(--ochre-soft);
+  border: 1px solid rgba(180, 105, 39, 0.24);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-primary);
+}
+
+.offline-banner[hidden] {
+  display: none;
+}
+
+.offline-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.offline-copy strong {
+  color: var(--ochre);
+  font-weight: 600;
+}
+
+.offline-copy span {
+  color: var(--ink-secondary);
+}
+
+.btn-retry-sm {
+  flex-shrink: 0;
+  height: 30px;
+  padding: 0 var(--s-3);
+  border-radius: 999px;
+  border: 1px solid rgba(180, 105, 39, 0.35);
+  background: var(--bg-card);
+  color: var(--ochre);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
 .pwa-tip {
   display: flex;
   align-items: flex-start;

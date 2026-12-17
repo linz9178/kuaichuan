@@ -261,6 +261,56 @@ func TestClassifyUSBNetAdapterAndAppleUSB(t *testing.T) {
 	if ParseAppleUSBDevicePresent([]string{`USB\VID_05AC&PID_0267\MAGIC_KEYBOARD`, `USB\VID_12D1&PID_1101\DEV1`}) {
 		t.Fatalf("expected non-iOS devices ignored")
 	}
+
+	if isPhone, name, isHDB := ClassifyUSBPhoneNode(
+		`USB\VID_339B&PID_107F&MI_00\9&1234`,
+		"WPD",
+		"DemoPhone X",
+		"MTP USB Device",
+		[]string{`USB\MS_COMP_MTP`},
+	); !isPhone || name != "DemoPhone X" || isHDB {
+		t.Fatalf("expected WPD MTP phone detected with real name, got (%v, %q, %v)", isPhone, name, isHDB)
+	}
+	if isPhone, _, isHDB := ClassifyUSBPhoneNode(
+		`USB\VID_339B&PID_107F&MI_02\9&1234`,
+		"",
+		"HDB Interface",
+		"",
+		[]string{`USB\Class_ff&SubClass_48&Prot_01`},
+	); !isPhone || !isHDB {
+		t.Fatalf("expected HDB Interface detected, got (%v, %v)", isPhone, isHDB)
+	}
+	if isPhone, _, _ := ClassifyUSBPhoneNode(
+		`USB\VID_0B05&PID_1BED&MI_00\9&1234`,
+		"USBDevice",
+		"AURA LED Controller",
+		"AURA LED Controller",
+		[]string{`USB\Class_03&SubClass_00&Prot_00`},
+	); isPhone {
+		t.Fatalf("expected motherboard RGB controller rejected")
+	}
+}
+
+func TestPluggedAndroidPhoneWithoutUSBDebuggingShowsNeedsSetup(t *testing.T) {
+	runner := &mockRunner{}
+	mgr := NewDualManagerWithRunner(18899, "", "", runner, nil)
+	mgr.findHDCFn = func(string) string { return "" }
+	mgr.findADBFn = func(string) string { return "" }
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{
+			PhoneUSB:   true,
+			PhoneName:  "DemoPhone X",
+			HasHDBOnly: true,
+		}
+	})
+	mgr.poll(context.Background())
+	st := mgr.Status()
+	if st.State != StateNeedsSetup || st.Engine != "usb_setup" || !st.PhoneUSBDetected || st.PhoneUSBName != "DemoPhone X" {
+		t.Fatalf("expected usb_setup needs_setup for plugged phone without USB debugging, got %+v", st)
+	}
+	if !strings.Contains(st.Message, "USB 调试") || !strings.Contains(st.Message, "HDB") {
+		t.Fatalf("expected actionable HDB/USB debug hint, got %q", st.Message)
+	}
 }
 
 func TestIPhoneUSBSetupAndDirectConnectWithoutTools(t *testing.T) {
@@ -271,8 +321,8 @@ func TestIPhoneUSBSetupAndDirectConnectWithoutTools(t *testing.T) {
 	mgr.findADBFn = func(string) string { return "" }
 
 	// Phase 1: iPhone plugged in via USB, Personal Hotspot not enabled yet.
-	mgr.SetUSBNetDetector(func() ([]USBNetAdapter, bool) {
-		return nil, true
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{AppleUSB: true}
 	})
 	mgr.poll(context.Background())
 	st := mgr.Status()
@@ -281,14 +331,17 @@ func TestIPhoneUSBSetupAndDirectConnectWithoutTools(t *testing.T) {
 	}
 
 	// Phase 2: User toggles Personal Hotspot -> Apple Mobile Device Ethernet gets IPv4 172.20.10.2.
-	mgr.SetUSBNetDetector(func() ([]USBNetAdapter, bool) {
-		return []USBNetAdapter{{
-			ID:          "usbnet-7-172.20.10.2",
-			Name:        "以太网 3",
-			Description: "Apple Mobile Device Ethernet",
-			IPv4:        "172.20.10.2",
-			Kind:        "ios_usb",
-		}}, true
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{
+			AppleUSB: true,
+			Adapters: []USBNetAdapter{{
+				ID:          "usbnet-7-172.20.10.2",
+				Name:        "以太网 3",
+				Description: "Apple Mobile Device Ethernet",
+				IPv4:        "172.20.10.2",
+				Kind:        "ios_usb",
+			}},
+		}
 	})
 	mgr.poll(context.Background())
 	st = mgr.Status()
@@ -389,14 +442,17 @@ func TestMultiEngineAutoPortCrossMappingAndOpenOnPhones(t *testing.T) {
 	// Simulate PC server auto-shifted to 18905 while preserving phone bookmark port 18899.
 	mgr.SetPort(18905, 18899, true)
 	// Also plug in an iPhone simultaneously!
-	mgr.SetUSBNetDetector(func() ([]USBNetAdapter, bool) {
-		return []USBNetAdapter{{
-			ID:          "usbnet-9-172.20.10.2",
-			Name:        "Apple Mobile Device Ethernet",
-			Description: "Apple Mobile Device Ethernet",
-			IPv4:        "172.20.10.2",
-			Kind:        "ios_usb",
-		}}, true
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{
+			AppleUSB: true,
+			Adapters: []USBNetAdapter{{
+				ID:          "usbnet-9-172.20.10.2",
+				Name:        "Apple Mobile Device Ethernet",
+				Description: "Apple Mobile Device Ethernet",
+				IPv4:        "172.20.10.2",
+				Kind:        "ios_usb",
+			}},
+		}
 	})
 
 	ctx := context.Background()

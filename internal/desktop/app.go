@@ -85,7 +85,22 @@ func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, tr
 		app.handleStoreEvent(evt)
 	})
 	if err != nil {
-		return nil, err
+		// Never silently crash if a custom drive (e.g. unplugged removable drive) is temporarily missing;
+		// fall back cleanly to the default C-drive Downloads\Kuaichuan folder and inform the user.
+		fallbackDir := config.Default().ReceiveDir
+		if fallbackDir != app.cfg.ReceiveDir {
+			if stFallback, err2 := store.NewStore(fallbackDir, func(evt store.Event) {
+				app.handleStoreEvent(evt)
+			}); err2 == nil {
+				app.serverError = fmt.Sprintf("原接收目录 %s 暂不可访问，已临时回退至默认目录 %s（可在偏好设置中重新指定）", app.cfg.ReceiveDir, fallbackDir)
+				app.cfg.ReceiveDir = fallbackDir
+				st = stFallback
+				err = nil
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	app.storeMgr = st
 
@@ -112,6 +127,20 @@ func (a *App) Startup(ctx context.Context) {
 	a.ctx = ctx
 	a.mu.Unlock()
 
+	a.tray = NewTray(a.trayIconPNG, "USB 快传 · Kuaichuan", TrayCallbacks{
+		OnShow: a.ShowWindow,
+		OnToggleMini: func() {
+			a.ShowWindow()
+			a.mu.RLock()
+			next := !a.miniMode
+			a.mu.RUnlock()
+			a.ToggleMiniMode(next)
+		},
+		OnOpenDir:   func() { _ = a.OpenReceiveDir() },
+		OnReconnect: func() { a.ReconnectUSB() },
+		OnQuit:      a.QuitApp,
+	})
+
 	if err := a.srv.Start(); err != nil {
 		a.mu.Lock()
 		a.serverError = err.Error()
@@ -126,20 +155,6 @@ func (a *App) Startup(ctx context.Context) {
 
 	a.hdcMgr.Start(ctx)
 	a.clipWatcher.Start()
-
-	a.tray = NewTray(a.trayIconPNG, "USB 快传 · Kuaichuan", TrayCallbacks{
-		OnShow: a.ShowWindow,
-		OnToggleMini: func() {
-			a.ShowWindow()
-			a.mu.RLock()
-			next := !a.miniMode
-			a.mu.RUnlock()
-			a.ToggleMiniMode(next)
-		},
-		OnOpenDir:   func() { _ = a.OpenReceiveDir() },
-		OnReconnect: func() { a.ReconnectUSB() },
-		OnQuit:      a.QuitApp,
-	})
 
 	runtime.OnFileDrop(ctx, func(x, y int, paths []string) {
 		if len(paths) > 0 {
@@ -598,6 +613,24 @@ func (a *App) ChooseReceiveDir() (string, error) {
 	return dir, nil
 }
 
+// ResetReceiveDir restores the default receive folder (C:\Users\<user>\Downloads\Kuaichuan).
+func (a *App) ResetReceiveDir() (string, error) {
+	dir := config.Default().ReceiveDir
+	if err := a.storeMgr.SetReceiveDir(dir); err != nil {
+		return "", err
+	}
+	a.mu.Lock()
+	a.cfg.ReceiveDir = dir
+	cfgCopy := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		_ = config.Save(cfgPath, cfgCopy)
+	}
+	return dir, nil
+}
+
 // UpdateConfig persists port (0 = auto) and custom hdc.exe / adb.exe paths, applying changes immediately.
 func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, error) {
 	a.mu.Lock()
@@ -725,7 +758,13 @@ func (a *App) handleUSBChange(st hdc.Status) {
 		case hdc.StateUnauthorized:
 			tip = "USB 快传 · 请在手机上允许 USB 调试"
 		case hdc.StateNeedsSetup:
-			tip = "USB 快传 · 检测到 iPhone，请开启个人热点"
+			if st.Engine == "ios_usb" {
+				tip = "USB 快传 · 检测到 iPhone，请开启个人热点"
+			} else if st.PhoneUSBName != "" {
+				tip = fmt.Sprintf("USB 快传 · %s 已插线，待开启 USB 调试", st.PhoneUSBName)
+			} else {
+				tip = "USB 快传 · 手机已插线，待开启 USB 调试"
+			}
 		case hdc.StateConnecting:
 			tip = "USB 快传 · 正在建立 USB 通道"
 		}

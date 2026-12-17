@@ -187,6 +187,40 @@ func (s *Server) Restart(newPreferredPort int) (int, bool, error) {
 		s.mu.Unlock()
 		return currPort, false, nil
 	}
+	// If saving auto-port while already running on an auto-shifted port (e.g. 18900 because 18899 is busy),
+	// try reclaiming DefaultPort first; if still busy, keep currPort instead of drifting 18900 -> 18901.
+	if newPreferredPort == config.AutoPort && currLN != nil && currPort != config.DefaultPort {
+		s.preferredPort = newPreferredPort
+		s.mu.Unlock()
+		if defaultLN, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", config.DefaultPort)); err == nil {
+			s.mu.Lock()
+			oldLN := s.ln
+			prevUSBIPs := make([]string, 0, len(s.extraListeners))
+			oldExtra := make([]net.Listener, 0, len(s.extraListeners))
+			for ip, eln := range s.extraListeners {
+				prevUSBIPs = append(prevUSBIPs, ip)
+				oldExtra = append(oldExtra, eln)
+			}
+			s.ln = defaultLN
+			s.port = config.DefaultPort
+			s.autoAssigned = false
+			s.extraListeners = make(map[string]net.Listener)
+			s.allowedHosts = make(map[string]bool)
+			s.mu.Unlock()
+			if oldLN != nil {
+				_ = oldLN.Close()
+			}
+			for _, eln := range oldExtra {
+				_ = eln.Close()
+			}
+			go s.serveListener(defaultLN)
+			if len(prevUSBIPs) > 0 {
+				s.SyncUSBNetIPs(prevUSBIPs)
+			}
+			return config.DefaultPort, false, nil
+		}
+		return currPort, true, nil
+	}
 
 	// Capture currently bound USB-Net IPs so we rebind them on the new port seamlessly.
 	prevUSBIPs := make([]string, 0, len(s.extraListeners))

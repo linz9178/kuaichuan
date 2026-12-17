@@ -15,6 +15,15 @@ type USBNetAdapter struct {
 	Kind        string // "ios_usb" or "usb_net"
 }
 
+// USBProbeResult summarizes read-only Windows USB network adapters and physically connected smartphones.
+type USBProbeResult struct {
+	Adapters   []USBNetAdapter
+	AppleUSB   bool
+	PhoneUSB   bool
+	PhoneName  string
+	HasHDBOnly bool
+}
+
 var usbNetDenyTokens = []string{
 	"wintun",
 	"meta tunnel",
@@ -123,6 +132,80 @@ func ParseAppleUSBDevicePresent(instanceIDs []string) bool {
 		}
 		switch pid {
 		case "1901", "1902", "1903", "1904", "1905":
+			return true
+		}
+	}
+	return false
+}
+
+// ClassifyUSBPhoneNode checks whether a present USB PnP node is a real plugged-in smartphone interface
+// (WPD/MTP portable device, ADB/HDC/HDB mobile interface) rather than PC peripherals like RGB controllers,
+// mice, keyboards, hubs, or audio devices.
+func ClassifyUSBPhoneNode(instanceID, devClass, friendly, desc string, compatIDs []string) (isPhone bool, name string, isHDB bool) {
+	upperID := strings.ToUpper(strings.TrimSpace(instanceID))
+	// Apple iOS devices are handled separately by ParseAppleUSBDevicePresent so they get iOS-specific guidance.
+	if strings.Contains(upperID, "VID_05AC") {
+		return false, "", false
+	}
+
+	cls := strings.ToUpper(strings.TrimSpace(devClass))
+	for _, rawC := range compatIDs {
+		c := strings.ToUpper(strings.TrimSpace(rawC))
+		switch {
+		case strings.Contains(c, "MS_COMP_MTP"):
+			isPhone = true
+		case strings.Contains(c, "CLASS_FF&SUBCLASS_42&PROT_01"): // ADB interface
+			isPhone = true
+		case strings.Contains(c, "CLASS_FF&SUBCLASS_50&PROT_01"): // HDC interface
+			isPhone = true
+		case strings.Contains(c, "CLASS_FF&SUBCLASS_48&PROT_01"): // HDB interface
+			isPhone = true
+			isHDB = true
+		}
+	}
+
+	if cls == "WPD" && strings.HasPrefix(upperID, "USB\\") {
+		isPhone = true
+	}
+
+	combinedName := strings.ToLower(strings.TrimSpace(friendly + " " + desc))
+	if strings.Contains(combinedName, "hdb interface") {
+		isPhone = true
+		isHDB = true
+	}
+
+	if !isPhone {
+		return false, "", false
+	}
+
+	if friendly != "" && !isGenericUSBName(friendly) {
+		name = strings.TrimSpace(friendly)
+	} else if desc != "" && !isGenericUSBName(desc) {
+		name = strings.TrimSpace(desc)
+	}
+	return true, name, isHDB
+}
+
+func isGenericUSBName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return true
+	}
+	generic := []string{
+		"usb composite device",
+		"usb 输入设备",
+		"usb 大容量存储设备",
+		"usb mass storage",
+		"usb device",
+		"generic usb",
+		"hdb interface",
+		"adb interface",
+		"hdc interface",
+		"mtp usb device",
+		"usb root hub",
+	}
+	for _, g := range generic {
+		if strings.Contains(lower, g) {
 			return true
 		}
 	}

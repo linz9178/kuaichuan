@@ -27,6 +27,8 @@
     connPill: document.getElementById('connPill'),
     connText: document.getElementById('connText'),
     deviceInfo: document.getElementById('deviceInfo'),
+    offlineBanner: document.getElementById('offlineBanner'),
+    reconnectNowBtn: document.getElementById('reconnectNowBtn'),
     pwaTip: document.getElementById('pwaTip'),
     pwaTipText: document.getElementById('pwaTipText'),
     dismissTipBtn: document.getElementById('dismissTipBtn'),
@@ -116,7 +118,7 @@
   const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
   const isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
   if (els.pwaTipText && isIOS) {
-    els.pwaTipText.innerHTML = '<strong>添加到主屏幕随时用：</strong>点击 Safari 底部「分享 → 添加到主屏幕」，以后插线点图标即可秒开。';
+    els.pwaTipText.innerHTML = '<strong>添加到主屏幕随时用：</strong>打开浏览器底部「分享 → 添加到主屏幕」，以后插线点图标即可秒开。';
   }
   if (!isStandalone && !localStorage.getItem('kuaichuan_hide_tip')) {
     els.pwaTip.hidden = false;
@@ -126,8 +128,20 @@
     localStorage.setItem('kuaichuan_hide_tip', '1');
   });
 
+  let swReg = null;
   if ('serviceWorker' in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
+    const hadController = !!navigator.serviceWorker.controller;
+    let reloadedForSW = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (hadController && !reloadedForSW) {
+        reloadedForSW = true;
+        window.location.reload();
+      }
+    });
+    navigator.serviceWorker.register('/sw.js').then((reg) => {
+      swReg = reg;
+      reg.update().catch(() => {});
+    }).catch(() => {});
   }
 
   async function fetchState() {
@@ -149,10 +163,15 @@
   function setConnStatus(ok, label) {
     els.connPill.className = 'status-pill ' + (ok ? 'ok' : 'warn');
     els.connText.textContent = label;
+    if (els.offlineBanner) {
+      els.offlineBanner.hidden = ok;
+    }
   }
 
   let wsRetryMs = 1000;
+  let wsRetryTimer = null;
   function connectWS() {
+    clearTimeout(wsRetryTimer);
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -164,6 +183,9 @@
       wsRetryMs = 1000;
       setConnStatus(true, 'USB 直连');
       fetchState();
+      if (swReg) {
+        swReg.update().catch(() => {});
+      }
     };
 
     ws.onmessage = (ev) => {
@@ -194,14 +216,23 @@
 
     ws.onclose = () => {
       state.ws = null;
-      setConnStatus(false, '重连中');
-      setTimeout(connectWS, wsRetryMs);
+      setConnStatus(false, '未连上电脑');
+      wsRetryTimer = setTimeout(connectWS, wsRetryMs);
       wsRetryMs = Math.min(wsRetryMs * 1.5, 5000);
     };
 
     ws.onerror = () => {
       ws.close();
     };
+  }
+
+  if (els.reconnectNowBtn) {
+    els.reconnectNowBtn.addEventListener('click', () => {
+      wsRetryMs = 1000;
+      setConnStatus(false, '重连中');
+      connectWS();
+      fetchState();
+    });
   }
 
   document.addEventListener('visibilitychange', () => {
@@ -626,7 +657,7 @@
       task.uploadId = initData.uploadId;
 
       const doneSet = new Set(initData.uploadedChunks || []);
-      const totalChunks = initData.TotalChunks || initData.totalChunks;
+      const totalChunks = initData.totalChunks ?? initData.TotalChunks ?? 0;
       const chunkSize = initData.chunkSize || state.chunkSize;
 
       let alreadyBytes = 0;

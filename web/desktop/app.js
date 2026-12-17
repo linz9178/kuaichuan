@@ -73,6 +73,7 @@
     previewRevealBtn: document.getElementById('previewRevealBtn'),
     cfgRecvDir: document.getElementById('cfgRecvDir'),
     chooseRecvBtn: document.getElementById('chooseRecvBtn'),
+    resetRecvBtn: document.getElementById('resetRecvBtn'),
     cfgPort: document.getElementById('cfgPort'),
     cfgHdcPath: document.getElementById('cfgHdcPath'),
     cfgAdbPath: document.getElementById('cfgAdbPath'),
@@ -234,6 +235,8 @@
     let stateLabel = labels[st] || st;
     if (st === 'connected' && usb.engine) {
       stateLabel = `已连接 · ${engineLabels[usb.engine] || String(usb.engine).toUpperCase()}`;
+    } else if (st === 'needs_setup') {
+      stateLabel = usb.engine === 'ios_usb' ? 'iPhone 待启用' : '已插线 · 待开调试';
     }
     els.usbStateText.textContent = stateLabel;
 
@@ -346,7 +349,7 @@
       if (it.kind === 'folder') iconHtml = `<div class="item-icon tone-warm">${ICONS.folder}</div>`;
       else if (it.kind === 'text') iconHtml = `<div class="item-icon">${ICONS.text}</div>`;
       else if (it.kind === 'image') {
-        iconHtml = `<img class="item-thumb" src="/media/${encodeURIComponent(it.id)}" data-preview="${encodeURIComponent(it.id)}" alt="图片" />`;
+        iconHtml = `<img class="item-thumb" src="/media/${encodeURIComponent(it.id)}" data-preview="${encodeURIComponent(it.id)}" alt="图片" onerror="this.style.display='none'" />`;
       } else {
         const badge = getFileBadge(it.name);
         if (badge) {
@@ -817,10 +820,30 @@
     const dir = await api().ChooseReceiveDir();
     if (dir) {
       els.cfgRecvDir.value = dir;
+      els.openDirBtn.title = '打开接收目录：' + dir;
       if (state.config) state.config.receiveDir = dir;
+      els.serverErrorBanner.hidden = true;
       showToast('接收目录已更新');
     }
   });
+
+  if (els.resetRecvBtn) {
+    els.resetRecvBtn.addEventListener('click', async () => {
+      if (!api()) return;
+      try {
+        const dir = await api().ResetReceiveDir();
+        if (dir) {
+          els.cfgRecvDir.value = dir;
+          els.openDirBtn.title = '打开接收目录：' + dir;
+          if (state.config) state.config.receiveDir = dir;
+          els.serverErrorBanner.hidden = true;
+          showToast('已恢复默认接收目录：' + dir);
+        }
+      } catch (e) {
+        showToast('恢复默认目录失败：' + e);
+      }
+    });
+  }
 
   els.intSendTo.addEventListener('change', async () => {
     if (!api()) return;

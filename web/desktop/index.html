@@ -193,10 +193,10 @@
 
         <div class="guide-panel" data-guide-panel="android">
           <ol>
-            <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于手机</code> 连点 7 次版本号开启开发者模式，再打开 <strong>USB 调试</strong>；插线弹窗勾选「始终允许」。</li>
+            <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于手机</code> 连点 7 次版本号开启开发者模式，再打开 <strong>USB 调试</strong>；荣耀/华为/小米建议同时勾选 <strong>「仅充电模式下允许 ADB 调试」</strong>，插线弹窗勾选「始终允许」。</li>
             <li><strong>自动建立纯有线隧道</strong>：自动兼容 <strong>Android（ADB）</strong>、<strong>HarmonyOS 2–4（ADB）</strong> 与 <strong>HarmonyOS 5+（HDC）</strong>，自动分配空闲端口，开飞行模式也能高速互传。</li>
-            <li><strong>免输地址一键直达</strong>：待左侧显示「已连接」后，直接点左侧 <strong>「手机打开」</strong> 唤醒手机浏览器，或扫码访问 <code class="mono" id="guideUrl">http://127.0.0.1:18899</code>。</li>
-            <li><strong>添加到桌面随时用</strong>：在手机浏览器菜单点「添加至桌面 / 添加书签」，以后插线点图标即开即传。</li>
+            <li><strong>免输地址一键直达</strong>：待左侧显示「已连接」后，直接点左侧 <strong>「手机打开」</strong> 唤醒手机浏览器，或打开手机浏览器访问 <code class="mono" id="guideUrl">http://127.0.0.1:18899</code>。</li>
+            <li><strong>添加到桌面随时用</strong>：打开浏览器菜单点「添加到主屏幕 / 添加书签」，以后插线点图标即开即传。</li>
           </ol>
         </div>
 
@@ -236,10 +236,11 @@
         <div class="settings-section">
           <div class="section-label">连接与存储</div>
           <label class="field">
-            <span>手机文件接收目录</span>
+            <span>手机文件接收目录（默认在 C 盘「下载\Kuaichuan」，可自由改至其他盘）</span>
             <div class="field-row">
               <input id="cfgRecvDir" type="text" readonly class="mono" />
-              <button class="btn" id="chooseRecvBtn">更改</button>
+              <button class="btn" id="chooseRecvBtn" type="button">更改</button>
+              <button class="btn" id="resetRecvBtn" type="button" title="恢复为系统默认 C 盘下载目录">恢复默认</button>
             </div>
           </label>
           <label class="field">
@@ -331,7 +332,7 @@
       <div class="modal-foot space-between">
         <div class="foot-left">
           <button class="ghost-btn danger" id="quitAppBtn">完全退出程序</button>
-          <span class="version-tag mono" id="appVersionTag">v1.4.0</span>
+          <span class="version-tag mono" id="appVersionTag">v1.4.1</span>
         </div>
         <div class="foot-right">
           <button class="btn" data-close="settingsModal">取消</button>

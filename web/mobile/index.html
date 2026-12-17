@@ -29,9 +29,17 @@
   </header>
 
   <main class="container">
+    <section class="offline-banner" id="offlineBanner" hidden>
+      <div class="offline-copy">
+        <strong>尚未连上电脑</strong>
+        <span>请插好 USB 数据线并确认电脑端已启动；Android / 鸿蒙需开启「USB 调试」或「USB 网络共享」，iPhone 需开启「个人热点」。</span>
+      </div>
+      <button class="btn-retry-sm" id="reconnectNowBtn" type="button">重新连接</button>
+    </section>
+
     <section class="pwa-tip" id="pwaTip" hidden>
       <div class="pwa-tip-text" id="pwaTipText">
-        <strong>添加到桌面随时用：</strong>点击浏览器菜单「添加至主屏幕 / 添加书签」，以后插线点图标即可秒开。
+        <strong>打开浏览器随时直连：</strong>点击浏览器菜单「添加到主屏幕 / 添加书签」，以后插线点图标即可秒开。
       </div>
       <button class="icon-btn" id="dismissTipBtn" aria-label="关闭">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>

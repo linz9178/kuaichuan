@@ -579,6 +579,20 @@ func (s *Store) InitUpload(req InitUploadRequest) (InitUploadResponse, error) {
 	}
 
 	s.mu.Lock()
+	if raced := s.uploads[uploadID]; raced != nil {
+		s.mu.Unlock()
+		_ = partFile.Close()
+		raced.mu.Lock()
+		resp := InitUploadResponse{
+			UploadID:       uploadID,
+			Filename:       raced.meta.Filename,
+			ChunkSize:      raced.meta.ChunkSize,
+			TotalChunks:    raced.meta.TotalChunks,
+			UploadedChunks: collectDone(raced.done),
+		}
+		raced.mu.Unlock()
+		return resp, nil
+	}
 	s.uploads[uploadID] = au
 	s.mu.Unlock()
 
@@ -663,19 +677,23 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 	}
 
 	au.mu.Lock()
-	defer au.mu.Unlock()
-
 	if au.receivedCount != au.meta.TotalChunks {
-		return Item{}, fmt.Errorf("incomplete upload: %d/%d chunks received", au.receivedCount, au.meta.TotalChunks)
+		rec := au.receivedCount
+		tot := au.meta.TotalChunks
+		au.mu.Unlock()
+		return Item{}, fmt.Errorf("incomplete upload: %d/%d chunks received", rec, tot)
 	}
 	if au.partFile != nil {
 		if err := au.partFile.Truncate(au.meta.TotalBytes); err != nil {
+			au.mu.Unlock()
 			return Item{}, err
 		}
 		if err := au.partFile.Sync(); err != nil {
+			au.mu.Unlock()
 			return Item{}, err
 		}
 		if err := au.partFile.Close(); err != nil {
+			au.mu.Unlock()
 			return Item{}, err
 		}
 		au.partFile = nil
@@ -683,11 +701,13 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 
 	hashHex, err := hashFileSHA256(au.partPath)
 	if err != nil {
+		au.mu.Unlock()
 		return Item{}, err
 	}
 
 	dest := uniqueDestPath(recvDir, au.meta.Filename)
 	if err := moveFile(au.partPath, dest); err != nil {
+		au.mu.Unlock()
 		return Item{}, err
 	}
 	_ = os.Remove(au.metaPath)
@@ -703,6 +723,8 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 
 	au.status = UploadStatusCompleted
 	prog := au.snapshotLocked()
+	totalBytes := au.meta.TotalBytes
+	au.mu.Unlock()
 
 	s.mu.Lock()
 	delete(s.uploads, uploadID)
@@ -713,7 +735,7 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 		Kind:      kind,
 		Direction: DirPhoneToPC,
 		Name:      filepath.Base(dest),
-		Size:      au.meta.TotalBytes,
+		Size:      totalBytes,
 		MimeType:  mimeType,
 		LocalPath: dest,
 		SHA256:    hashHex,

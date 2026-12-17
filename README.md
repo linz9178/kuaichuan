@@ -56,15 +56,16 @@
 
 ### 1. 下载成品
 前往本仓库 **[Releases 页面](https://github.com/linz9178/kuaichuan/releases)** 下载最新版本：
-- **`kuaichuan-v1.4.0-windows-amd64-bundle.zip`（推荐）**：包含 `kuaichuan.exe` + Google 官方签名 `adb.exe` 与 WinUSB 运行库，解压即用，Android / HarmonyOS / iPhone 全开箱支持。
-- **`kuaichuan-v1.4.0-windows-amd64.exe`**：单文件绿色版，适合 iPhone / USB 网卡直连或已装有 `adb` / `hdc` 的用户。
+- **`kuaichuan-v1.4.1-windows-amd64-bundle.zip`（推荐）**：包含 `kuaichuan.exe` + Google 官方签名 `adb.exe` 与 WinUSB 运行库，解压即用，Android / HarmonyOS / iPhone 全开箱支持。
+- **`kuaichuan-v1.4.1-windows-amd64.exe`**：单文件绿色版，适合 iPhone / USB 网卡直连或已装有 `adb` / `hdc` 的用户。
+- 默认接收目录为系统 C 盘 `C:\Users\<用户名>\Downloads\Kuaichuan`，可在右上/侧边栏「偏好设置」中随时改到其他盘符（若自定义移动硬盘暂未接入，会自动安全回退至默认目录不闪退）。
 
 ### 2. 连接你的手机（按系统三选一）
 
 #### Android / HarmonyOS（推荐，纯有线零防火墙）
-1. 首次在手机开启 **开发者选项 → USB 调试**，插线时勾选「始终允许」。
-2. 打开电脑端 `kuaichuan.exe`，待左侧显示 **「已连接」** 后，直接点 **「手机打开」** 或点击 **「扫码连接」**。
-3. 在手机浏览器菜单选择 **「添加到主屏幕 / 添加至桌面」**，以后插线点图标即可秒开。
+1. 首次在手机开启 **开发者选项 → USB 调试**（荣耀/华为/小米建议同时勾选 **「仅充电模式下允许 ADB 调试」**），插线时勾选「始终允许」。
+2. 打开电脑端 `kuaichuan.exe`，待左侧显示 **「已连接」** 后，直接点 **「手机打开」** 或点击 **「扫码连接」**（若提示「已插线 · 待开调试」，说明数据线已接通，按提示开启 USB 调试或直接切「USB 网络共享」即可）。
+3. 打开手机浏览器菜单选择 **「添加到主屏幕 / 添加书签」**，以后插线点图标即可秒开。
 
 #### iPhone / iPad（纯 USB 线 + Safari，免装 iOS App）
 1. 首次在 Windows 微软商店安装官方 **Apple 设备（Apple Devices）** 或 iTunes（提供 `Apple Mobile Device Ethernet` 驱动）。

@@ -138,6 +138,7 @@ type Tray struct {
 	mu               sync.Mutex
 	hwnd             uintptr
 	hIcon            uintptr
+	tooltip          string
 	taskbarCreatedId uint32
 	cb               TrayCallbacks
 	ready            chan struct{}
@@ -151,9 +152,10 @@ var activeTray *Tray
 // NewTray starts the Windows system tray message loop on a dedicated OS thread.
 func NewTray(iconPNG []byte, tooltip string, cb TrayCallbacks) *Tray {
 	t := &Tray{
-		cb:    cb,
-		ready: make(chan struct{}),
-		done:  make(chan struct{}),
+		tooltip: tooltip,
+		cb:      cb,
+		ready:   make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	activeTrayMu.Lock()
 	activeTray = t
@@ -271,6 +273,7 @@ func (t *Tray) ShowBalloon(title, message string) {
 // SetTooltip updates the Windows system tray hover tooltip text dynamically.
 func (t *Tray) SetTooltip(tooltip string) {
 	t.mu.Lock()
+	t.tooltip = tooltip
 	hwnd := t.hwnd
 	closed := t.closed
 	t.mu.Unlock()
@@ -314,7 +317,13 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	activeTrayMu.Unlock()
 
 	if t != nil && t.taskbarCreatedId != 0 && msg == t.taskbarCreatedId {
-		t.addIcon("USB 快传 · Kuaichuan")
+		t.mu.Lock()
+		tip := t.tooltip
+		t.mu.Unlock()
+		if tip == "" {
+			tip = "USB 快传 · Kuaichuan"
+		}
+		t.addIcon(tip)
 		return 0
 	}
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -108,7 +109,7 @@ func (w *Watcher) checkOnce() {
 		return
 	}
 
-	payload, err := w.ReadCurrent()
+	payload, err := w.readCurrentLocked()
 	if err != nil {
 		return
 	}
@@ -140,6 +141,15 @@ func (w *Watcher) checkOnce() {
 
 // ReadCurrent reads the current Windows clipboard content (files, screenshot image, or text).
 func (w *Watcher) ReadCurrent() (Payload, error) {
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
+	return w.readCurrentLocked()
+}
+
+func (w *Watcher) readCurrentLocked() (Payload, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	if !openClipboardWithRetry() {
 		return Payload{}, errors.New("无法访问系统剪贴板")
 	}
@@ -176,6 +186,8 @@ func (w *Watcher) WriteText(text string) error {
 	data := EncodeUTF16Z(text)
 	w.clipMu.Lock()
 	defer w.clipMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if !openClipboardWithRetry() {
 		return errors.New("无法打开系统剪贴板，请重试")
@@ -211,6 +223,8 @@ func (w *Watcher) WriteFiles(paths []string) error {
 
 	w.clipMu.Lock()
 	defer w.clipMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if !openClipboardWithRetry() {
 		return errors.New("无法打开系统剪贴板，请重试")
@@ -244,6 +258,8 @@ func (w *Watcher) WriteImageFile(path string) error {
 
 	w.clipMu.Lock()
 	defer w.clipMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 
 	if !openClipboardWithRetry() {
 		return errors.New("无法打开系统剪贴板，请重试")
