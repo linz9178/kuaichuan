@@ -3,10 +3,12 @@ package hdc
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +32,9 @@ type Runner interface {
 
 // Target represents a single device entry from `hdc list targets`.
 type Target struct {
-	Serial string
-	State  string // "connected", "unauthorized", "offline"
+	Serial    string
+	State     string // "connected", "unauthorized", "offline"
+	Transport string // "usb", "tcp", "emulator"
 }
 
 // PhoneEndpoint describes one live reachable URL for a connected phone (loopback USB tunnel or USB Ethernet IP).
@@ -46,6 +49,7 @@ type PhoneEndpoint struct {
 type DeviceSummary struct {
 	Serial       string `json:"serial"`
 	Engine       string `json:"engine"` // "hdc", "adb", "ios_usb", "usb_net"
+	Transport    string `json:"transport,omitempty"`
 	Model        string `json:"model,omitempty"`
 	OSVersion    string `json:"osVersion,omitempty"`
 	PhoneURL     string `json:"phoneUrl,omitempty"`
@@ -83,6 +87,7 @@ type Status struct {
 type tunnelBinding struct {
 	phonePort int
 	pcPort    int
+	owned     bool
 }
 
 // Manager keeps HDC (HarmonyOS), ADB (Android/HarmonyOS), and USB-Net (iPhone/iPad/RNDIS/NCM) channels alive.
@@ -91,6 +96,7 @@ type Manager struct {
 	port               int
 	preferredPhonePort int
 	autoPort           bool
+	allowWirelessDebug bool
 	hdcOverride        string
 	adbOverride        string
 	runner             Runner
@@ -98,11 +104,16 @@ type Manager struct {
 	findHDCFn          func(string) string
 	findADBFn          func(string) string
 	detectUSBNetFn     func() USBProbeResult
+	usbNetBinder       func([]string) []string
 
 	status             Status
 	startedHDC         bool
 	startedADB         bool
 	loopStarted        bool
+	stopped            bool
+	loopCancel         context.CancelFunc
+	pollCancel         context.CancelFunc
+	configGen          uint64
 	hdcVersion         string
 	adbVersion         string
 	lastADBRefreshSig  string
@@ -188,6 +199,36 @@ func (m *Manager) SetUSBNetDetector(fn func() USBProbeResult) {
 	m.mu.Unlock()
 }
 
+// SetUSBNetBinder injects a callback that opens HTTP listeners for detected USB-Net IPs and returns the IPs that actually bound.
+func (m *Manager) SetUSBNetBinder(fn func([]string) []string) {
+	m.mu.Lock()
+	m.usbNetBinder = fn
+	m.mu.Unlock()
+}
+
+// SetAllowWirelessDebug controls whether paired wireless/TCP ADB & HDC targets are accepted alongside physical USB devices.
+func (m *Manager) SetAllowWirelessDebug(allow bool) {
+	m.mu.Lock()
+	changed := m.allowWirelessDebug != allow
+	m.allowWirelessDebug = allow
+	if changed {
+		m.configGen++
+		if m.pollCancel != nil {
+			m.pollCancel()
+		}
+	}
+	m.mu.Unlock()
+	if changed {
+		m.wakeIfStarted()
+	}
+}
+
+func (m *Manager) currentConfigGen() uint64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.configGen
+}
+
 // Status returns a snapshot of the current USB status.
 func (m *Manager) Status() Status {
 	m.mu.RLock()
@@ -217,6 +258,8 @@ func (m *Manager) SetPort(pcPort, preferredPhonePort int, autoPort bool) {
 
 	m.mu.Lock()
 	prevPort := m.port
+	prevPrefPhonePort := m.preferredPhonePort
+	portChanged := prevPort != pcPort || prevPrefPhonePort != preferredPhonePort
 	hdcPath := m.status.HDCPath
 	adbPath := m.status.ADBPath
 	oldHDC := make(map[string]tunnelBinding, len(m.activeHDCTunnels))
@@ -236,13 +279,17 @@ func (m *Manager) SetPort(pcPort, preferredPhonePort int, autoPort bool) {
 	if !m.status.TunnelActive {
 		m.status.PhoneURL = fmt.Sprintf("http://127.0.0.1:%d", preferredPhonePort)
 	}
-	if prevPort != pcPort {
+	if portChanged {
+		m.configGen++
+		if m.pollCancel != nil {
+			m.pollCancel()
+		}
 		m.activeHDCTunnels = make(map[string]tunnelBinding)
 		m.activeADBTunnels = make(map[string]tunnelBinding)
 	}
 	m.mu.Unlock()
 
-	if prevPort != pcPort {
+	if portChanged {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		if hdcPath != "" {
@@ -252,7 +299,7 @@ func (m *Manager) SetPort(pcPort, preferredPhonePort int, autoPort bool) {
 		}
 		if adbPath != "" {
 			for serial, b := range oldADB {
-				_, _ = m.runner.Run(cleanCtx, adbPath, "-s", serial, "reverse", "--remove", fmt.Sprintf("tcp:%d", b.phonePort))
+				m.removeOwnedADBTunnel(cleanCtx, adbPath, serial, b)
 			}
 		}
 	}
@@ -327,14 +374,27 @@ func (m *Manager) Reconnect() {
 // Start launches the watchdog loop and keeps it running until ctx is cancelled or Shutdown is called.
 func (m *Manager) Start(ctx context.Context) {
 	m.mu.Lock()
+	if m.stopped || m.loopStarted {
+		m.mu.Unlock()
+		return
+	}
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	m.loopCancel = loopCancel
 	m.loopStarted = true
+	m.wg.Add(1)
 	m.mu.Unlock()
 
-	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
+		select {
+		case <-loopCtx.Done():
+			return
+		case <-m.stopCh:
+			return
+		default:
+		}
 		m.quickUSBNetPass()
-		m.poll(ctx)
+		m.poll(loopCtx)
 
 		// Drain any pre-start wakeup token so we don't immediately execute a duplicate poll on launch.
 		select {
@@ -347,14 +407,14 @@ func (m *Manager) Start(ctx context.Context) {
 
 		for {
 			select {
-			case <-ctx.Done():
+			case <-loopCtx.Done():
 				return
 			case <-m.stopCh:
 				return
 			case <-m.reconnectCh:
-				m.poll(ctx)
+				m.poll(loopCtx)
 			case <-ticker.C:
-				m.poll(ctx)
+				m.poll(loopCtx)
 			}
 		}
 	}()
@@ -364,9 +424,11 @@ func (m *Manager) Start(ctx context.Context) {
 func (m *Manager) quickUSBNetPass() {
 	m.mu.RLock()
 	detect := m.detectUSBNetFn
+	binder := m.usbNetBinder
 	pcPort := m.port
 	prefPhonePort := m.preferredPhonePort
 	autoPort := m.autoPort
+	gen := m.configGen
 	m.mu.RUnlock()
 	if detect == nil {
 		return
@@ -375,8 +437,12 @@ func (m *Manager) quickUSBNetPass() {
 	if len(probe.Adapters) == 0 {
 		return
 	}
-	usbNetDevs, usbNetIPs := buildUSBNetDevices(probe.Adapters, pcPort)
-	m.setStatus(m.buildAggregateStatus("", "", pcPort, prefPhonePort, autoPort, probe, usbNetIPs, usbNetDevs, ""))
+	boundSet := bindUSBNetAdapters(binder, probe.Adapters)
+	if m.currentConfigGen() != gen {
+		return
+	}
+	usbNetDevs, usbNetIPs, usbBindErr := buildUSBNetDevices(probe.Adapters, pcPort, boundSet)
+	m.setStatus(m.buildAggregateStatus("", "", pcPort, prefPhonePort, autoPort, probe, usbNetIPs, usbNetDevs, usbBindErr))
 }
 
 // OpenURLOnPhones opens the live Kuaichuan web URL directly in the browser on all connected ADB / HDC phones.
@@ -426,12 +492,50 @@ func (m *Manager) OpenURLOnPhones(ctx context.Context) (int, error) {
 	return launched, nil
 }
 
-// Shutdown removes all reverse tunnels we created and kills only the hdc/adb daemons we started.
+// Shutdown cancels in-flight polls, removes reverse tunnels we created, and kills only daemons we started.
 func (m *Manager) Shutdown(ctx context.Context) {
+	m.mu.Lock()
+	m.stopped = true
+	cancelLoop := m.loopCancel
+	m.loopCancel = nil
+	m.mu.Unlock()
+
 	m.stopOnce.Do(func() {
 		close(m.stopCh)
 	})
-	m.wg.Wait()
+	if cancelLoop != nil {
+		cancelLoop()
+	}
+
+	waitDone := make(chan struct{})
+	go func() {
+		m.wg.Wait()
+		close(waitDone)
+	}()
+	waitCtx := ctx
+	var cancelWait context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		waitCtx, cancelWait = context.WithTimeout(ctx, 3*time.Second)
+	}
+	select {
+	case <-waitDone:
+	case <-waitCtx.Done():
+	}
+	if cancelWait != nil {
+		cancelWait()
+	}
+
+	// Give tunnel/daemon cleanup a dedicated bounded budget so a slow cancelled poll cannot starve cleanup.
+	cleanBase := ctx
+	var cancelClean context.CancelFunc
+	if cleanBase.Err() != nil {
+		cleanBase, cancelClean = context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	} else if _, hasDeadline := cleanBase.Deadline(); !hasDeadline {
+		cleanBase, cancelClean = context.WithTimeout(cleanBase, 3*time.Second)
+	}
+	if cancelClean != nil {
+		defer cancelClean()
+	}
 
 	m.mu.RLock()
 	hdcPath := m.status.HDCPath
@@ -450,41 +554,66 @@ func (m *Manager) Shutdown(ctx context.Context) {
 
 	if hdcPath != "" {
 		for serial, b := range hdcTunnels {
-			rmCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			rmCtx, cancel := context.WithTimeout(cleanBase, 1500*time.Millisecond)
 			_, _ = m.runner.Run(rmCtx, hdcPath, "-t", serial, "fport", "rm", fmt.Sprintf("tcp:%d", b.phonePort), fmt.Sprintf("tcp:%d", b.pcPort))
 			cancel()
 		}
 		if startedHDC {
-			killCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			killCtx, cancel := context.WithTimeout(cleanBase, 1500*time.Millisecond)
 			_, _ = m.runner.Run(killCtx, hdcPath, "kill")
 			cancel()
 		}
 	}
 	if adbPath != "" {
 		for serial, b := range adbTunnels {
-			rmCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			_, _ = m.runner.Run(rmCtx, adbPath, "-s", serial, "reverse", "--remove", fmt.Sprintf("tcp:%d", b.phonePort))
+			rmCtx, cancel := context.WithTimeout(cleanBase, 1500*time.Millisecond)
+			m.removeOwnedADBTunnel(rmCtx, adbPath, serial, b)
 			cancel()
 		}
 		if startedADB {
-			killCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			killCtx, cancel := context.WithTimeout(cleanBase, 1500*time.Millisecond)
 			_, _ = m.runner.Run(killCtx, adbPath, "kill-server")
 			cancel()
 		}
 	}
 }
 
+func (m *Manager) removeOwnedADBTunnel(ctx context.Context, adbPath, serial string, b tunnelBinding) {
+	if !b.owned || adbPath == "" || serial == "" || b.phonePort <= 0 {
+		return
+	}
+	lsCtx, lsCancel := context.WithTimeout(ctx, 1*time.Second)
+	lsOut, lsErr := m.runner.Run(lsCtx, adbPath, "-s", serial, "reverse", "--list")
+	lsCancel()
+	if lsErr == nil && !ParseADBReverseLSPair(lsOut, b.phonePort, b.pcPort) {
+		// Remote rule already points elsewhere or was replaced externally; never clobber another tool's reverse rule.
+		return
+	}
+	_, _ = m.runner.Run(ctx, adbPath, "-s", serial, "reverse", "--remove", fmt.Sprintf("tcp:%d", b.phonePort))
+}
+
 func (m *Manager) poll(ctx context.Context) {
-	m.mu.RLock()
+	pollCtx, pollCancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	m.pollCancel = pollCancel
 	hdcOverride := m.hdcOverride
 	adbOverride := m.adbOverride
 	pcPort := m.port
 	prefPhonePort := m.preferredPhonePort
 	autoPort := m.autoPort
+	allowWireless := m.allowWirelessDebug
+	gen := m.configGen
 	findHDC := m.findHDCFn
 	findADB := m.findADBFn
 	detectUSBNet := m.detectUSBNetFn
-	m.mu.RUnlock()
+	binder := m.usbNetBinder
+	m.mu.Unlock()
+	defer func() {
+		pollCancel()
+		m.mu.Lock()
+		m.pollCancel = nil
+		m.mu.Unlock()
+	}()
 
 	if prefPhonePort < 1024 || prefPhonePort > 65535 {
 		prefPhonePort = pcPort
@@ -493,16 +622,17 @@ func (m *Manager) poll(ctx context.Context) {
 	hdcPath := findHDC(hdcOverride)
 	adbPath := findADB(adbOverride)
 
-	// Run read-only USB-Net & PnP phone probe first (<1ms) so pollADB immediately knows
-	// whether Windows sees a present ADB Interface (fixing Windows libusb same-VID/PID hotplug bug).
+	// Run read-only USB-Net & PnP phone probe first (<1ms), then actually bind USB-Net listeners before reporting status.
 	var (
 		probe      USBProbeResult
 		usbNetDevs []DeviceSummary
 		usbNetIPs  []string
+		usbBindErr string
 	)
 	if detectUSBNet != nil {
 		probe = detectUSBNet()
-		usbNetDevs, usbNetIPs = buildUSBNetDevices(probe.Adapters, pcPort)
+		boundSet := bindUSBNetAdapters(binder, probe.Adapters)
+		usbNetDevs, usbNetIPs, usbBindErr = buildUSBNetDevices(probe.Adapters, pcPort, boundSet)
 	}
 
 	var (
@@ -517,17 +647,20 @@ func (m *Manager) poll(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hdcDevs, hdcErrMsg = m.pollHDC(ctx, hdcPath, pcPort, prefPhonePort)
+			hdcDevs, hdcErrMsg = m.pollHDC(pollCtx, hdcPath, pcPort, prefPhonePort, allowWireless, gen)
 		}()
 	}
 	if adbPath != "" {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			adbDevs, adbErrMsg = m.pollADB(ctx, adbPath, pcPort, prefPhonePort, probe)
+			adbDevs, adbErrMsg = m.pollADB(pollCtx, adbPath, pcPort, prefPhonePort, allowWireless, gen, probe)
 		}()
 	}
 	wg.Wait()
+	if pollCtx.Err() != nil || m.currentConfigGen() != gen {
+		return
+	}
 
 	devices := make([]DeviceSummary, 0, len(hdcDevs)+len(adbDevs)+len(usbNetDevs))
 	devices = append(devices, hdcDevs...)
@@ -537,15 +670,37 @@ func (m *Manager) poll(ctx context.Context) {
 	if lastErrMsg == "" {
 		lastErrMsg = adbErrMsg
 	}
+	if lastErrMsg == "" {
+		lastErrMsg = usbBindErr
+	}
 
 	m.setStatus(m.buildAggregateStatus(hdcPath, adbPath, pcPort, prefPhonePort, autoPort, probe, usbNetIPs, devices, lastErrMsg))
 }
 
-func buildUSBNetDevices(adapters []USBNetAdapter, pcPort int) ([]DeviceSummary, []string) {
+func bindUSBNetAdapters(binder func([]string) []string, adapters []USBNetAdapter) map[string]bool {
+	if binder == nil {
+		return nil
+	}
+	candidateIPs := make([]string, 0, len(adapters))
+	for _, ad := range adapters {
+		if ad.IPv4 != "" {
+			candidateIPs = append(candidateIPs, ad.IPv4)
+		}
+	}
+	boundIPs := binder(candidateIPs)
+	boundSet := make(map[string]bool, len(boundIPs))
+	for _, ip := range boundIPs {
+		boundSet[ip] = true
+	}
+	return boundSet
+}
+
+func buildUSBNetDevices(adapters []USBNetAdapter, pcPort int, boundSet map[string]bool) ([]DeviceSummary, []string, string) {
 	var devs []DeviceSummary
 	var ips []string
+	var errMsg string
 	for _, ad := range adapters {
-		ips = append(ips, ad.IPv4)
+		bound := boundSet == nil || boundSet[ad.IPv4]
 		label := ad.Description
 		if ad.Kind == "ios_usb" {
 			label = fmt.Sprintf("iPhone / iPad USB (%s)", ad.IPv4)
@@ -554,6 +709,21 @@ func buildUSBNetDevices(adapters []USBNetAdapter, pcPort int) ([]DeviceSummary, 
 		} else {
 			label = fmt.Sprintf("USB 网卡直连 (%s)", ad.IPv4)
 		}
+		if !bound {
+			if errMsg == "" {
+				errMsg = fmt.Sprintf("无法在 USB 网卡 %s:%d 启动服务（可能被系统或防火墙拦截），正在自动重试", ad.IPv4, pcPort)
+			}
+			devs = append(devs, DeviceSummary{
+				Serial:       ad.ID,
+				Engine:       ad.Kind,
+				Model:        ad.Name,
+				OSVersion:    label,
+				State:        "error",
+				TunnelActive: false,
+			})
+			continue
+		}
+		ips = append(ips, ad.IPv4)
 		devs = append(devs, DeviceSummary{
 			Serial:       ad.ID,
 			Engine:       ad.Kind,
@@ -565,38 +735,66 @@ func buildUSBNetDevices(adapters []USBNetAdapter, pcPort int) ([]DeviceSummary, 
 			TunnelActive: true,
 		})
 	}
-	return devs, ips
+	return devs, ips, errMsg
 }
 
-func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhonePort int) ([]DeviceSummary, string) {
+func (m *Manager) listHDCTargets(ctx context.Context, hdcPath string) (string, error) {
+	vCtx, vCancel := context.WithTimeout(ctx, 5*time.Second)
+	out, err := m.runner.Run(vCtx, hdcPath, "list", "targets", "-v")
+	vCancel()
+	if err == nil && strings.TrimSpace(out) != "" {
+		return out, nil
+	}
+	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	out, err = m.runner.Run(listCtx, hdcPath, "list", "targets")
+	cancel()
+	return out, err
+}
+
+func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhonePort int, allowWireless bool, gen uint64) ([]DeviceSummary, string) {
 	m.ensureHDCServer(ctx, hdcPath, false)
 
-	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	out, err := m.runner.Run(listCtx, hdcPath, "list", "targets")
-	cancel()
+	out, err := m.listHDCTargets(ctx, hdcPath)
 	if err != nil && strings.TrimSpace(out) == "" {
 		// Auto-recover once if a previously running hdc server died unexpectedly.
 		m.ensureHDCServer(ctx, hdcPath, true)
-		retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
-		out, err = m.runner.Run(retryCtx, hdcPath, "list", "targets")
-		retryCancel()
+		out, err = m.listHDCTargets(ctx, hdcPath)
 	}
 	if err != nil && strings.TrimSpace(out) == "" {
 		return nil, fmt.Sprintf("执行 hdc list targets 失败: %v", err)
 	}
 
-	targets := ParseTargets(out)
+	rawTargets := ParseTargets(out)
+	var targets []Target
+	for _, tg := range rawTargets {
+		if tg.Transport == "emulator" {
+			continue
+		}
+		if tg.Transport == "tcp" && !allowWireless {
+			continue
+		}
+		targets = append(targets, tg)
+	}
+
 	seen := make(map[string]bool, len(targets))
 	var result []DeviceSummary
 	var lastErr string
 
 	for _, tg := range targets {
+		if ctx.Err() != nil || m.currentConfigGen() != gen {
+			return nil, ""
+		}
 		seen[tg.Serial] = true
+		devTransport := ""
+		if tg.Transport == "tcp" {
+			devTransport = "wireless"
+		}
 		if tg.State != "connected" {
 			result = append(result, DeviceSummary{
-				Serial: tg.Serial,
-				Engine: "hdc",
-				State:  tg.State,
+				Serial:    tg.Serial,
+				Engine:    "hdc",
+				Transport: devTransport,
+				State:     tg.State,
 			})
 			continue
 		}
@@ -608,18 +806,22 @@ func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhone
 		lsCancel()
 
 		phonePort := prefPhonePort
-		tunnelOK := ParseFportLSPair(lsOut, prefPhonePort, pcPort)
-		if !tunnelOK && prefPhonePort != pcPort && ParseFportLSPair(lsOut, pcPort, pcPort) {
+		tunnelOK := ParseFportLSPairForDevice(lsOut, tg.Serial, prefPhonePort, pcPort)
+		if !tunnelOK && prefPhonePort != pcPort && ParseFportLSPairForDevice(lsOut, tg.Serial, pcPort, pcPort) {
 			phonePort = pcPort
 			tunnelOK = true
 		}
 
+		newlyCreated := false
 		if !tunnelOK {
 			tryPorts := []int{prefPhonePort}
 			if prefPhonePort != pcPort {
 				tryPorts = append(tryPorts, pcPort)
 			}
 			for _, candidateRemote := range tryPorts {
+				if ctx.Err() != nil || m.currentConfigGen() != gen {
+					return nil, ""
+				}
 				rSpec := fmt.Sprintf("tcp:%d", candidateRemote)
 				lSpec := fmt.Sprintf("tcp:%d", pcPort)
 				rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
@@ -630,9 +832,10 @@ func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhone
 				lsOut2, _ := m.runner.Run(lsCtx2, hdcPath, "-t", tg.Serial, "fport", "ls")
 				lsCancel2()
 
-				if strings.Contains(rOut, "OK") || ParseFportLSPair(lsOut2, candidateRemote, pcPort) {
+				if strings.Contains(rOut, "OK") || ParseFportLSPairForDevice(lsOut2, tg.Serial, candidateRemote, pcPort) {
 					phonePort = candidateRemote
 					tunnelOK = true
+					newlyCreated = true
 					break
 				}
 				msg := strings.TrimSpace(rOut)
@@ -643,17 +846,29 @@ func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhone
 			}
 		}
 
+		if ctx.Err() != nil || m.currentConfigGen() != gen {
+			if newlyCreated {
+				rmCtx, rmCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				_, _ = m.runner.Run(rmCtx, hdcPath, "-t", tg.Serial, "fport", "rm", fmt.Sprintf("tcp:%d", phonePort), fmt.Sprintf("tcp:%d", pcPort))
+				rmCancel()
+			}
+			return nil, ""
+		}
+
 		devState := "connected"
 		if !tunnelOK {
 			devState = "error"
 		} else {
 			m.mu.Lock()
-			m.activeHDCTunnels[tg.Serial] = tunnelBinding{phonePort: phonePort, pcPort: pcPort}
+			if m.configGen == gen {
+				m.activeHDCTunnels[tg.Serial] = tunnelBinding{phonePort: phonePort, pcPort: pcPort, owned: true}
+			}
 			m.mu.Unlock()
 		}
 		result = append(result, DeviceSummary{
 			Serial:       tg.Serial,
 			Engine:       "hdc",
+			Transport:    devTransport,
 			OSVersion:    osVer,
 			PhoneURL:     fmt.Sprintf("http://127.0.0.1:%d", phonePort),
 			CanAutoOpen:  tunnelOK,
@@ -662,16 +877,21 @@ func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhone
 		})
 	}
 
+	if m.currentConfigGen() != gen {
+		return nil, ""
+	}
 	// Prune cache/active entries for unplugged HDC devices.
 	m.mu.Lock()
-	for s := range m.hdcOSCache {
-		if !seen[s] {
-			delete(m.hdcOSCache, s)
+	if m.configGen == gen {
+		for s := range m.hdcOSCache {
+			if !seen[s] {
+				delete(m.hdcOSCache, s)
+			}
 		}
-	}
-	for s := range m.activeHDCTunnels {
-		if !seen[s] {
-			delete(m.activeHDCTunnels, s)
+		for s := range m.activeHDCTunnels {
+			if !seen[s] {
+				delete(m.activeHDCTunnels, s)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -679,36 +899,63 @@ func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhone
 	return result, lastErr
 }
 
-func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhonePort int, probe USBProbeResult) ([]DeviceSummary, string) {
+func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhonePort int, allowWireless bool, gen uint64, probe USBProbeResult) ([]DeviceSummary, string) {
 	m.ensureADBServer(ctx, adbPath)
 
 	listCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	out, err := m.runner.Run(listCtx, adbPath, "devices", "-l")
 	cancel()
 
-	// If the ADB daemon died/reset mid-call, cleanly restart it once and retry.
+	// If the ADB daemon died/reset mid-call, only kill & restart when we own the daemon;
+	// never issue global `adb kill-server` against an external IDE/scrcpy ADB server.
 	if err != nil && isADBDaemonFault(out, err) {
-		m.restartADBServer(ctx, adbPath)
-		retryCtx, retryCancel := context.WithTimeout(ctx, 6*time.Second)
-		out, err = m.runner.Run(retryCtx, adbPath, "devices", "-l")
-		retryCancel()
+		m.mu.RLock()
+		ownedADB := m.startedADB
+		m.mu.RUnlock()
+		if ownedADB {
+			m.restartADBServer(ctx, adbPath)
+			retryCtx, retryCancel := context.WithTimeout(ctx, 6*time.Second)
+			out, err = m.runner.Run(retryCtx, adbPath, "devices", "-l")
+			retryCancel()
+		} else if isADBServerDown(out, err) {
+			m.ensureADBServer(ctx, adbPath)
+			retryCtx, retryCancel := context.WithTimeout(ctx, 6*time.Second)
+			out, err = m.runner.Run(retryCtx, adbPath, "devices", "-l")
+			retryCancel()
+		}
 	}
 
 	if err != nil && strings.TrimSpace(out) == "" {
 		return nil, fmt.Sprintf("执行 adb devices 失败: %v", err)
 	}
 
-	targets := ParseADBDevices(out)
+	allTargets := ParseADBDevices(out)
+	filterADB := func(list []ADBTarget) (kept []ADBTarget, usbCount int) {
+		for _, tg := range list {
+			if tg.Transport == "emulator" {
+				continue
+			}
+			if tg.Transport == "tcp" && !allowWireless {
+				continue
+			}
+			if tg.Transport == "usb" {
+				usbCount++
+			}
+			kept = append(kept, tg)
+		}
+		return kept, usbCount
+	}
+	targets, usbTargetCount := filterADB(allTargets)
 
-	// Auto-recover from the Windows adb libusb hotplug bug:
-	// Many phones (e.g. Honor/Huawei) keep the exact same USB VID/PID when toggling USB Debugging ON,
-	// so adb v37's in-house libusb scanner skips re-probing interfaces until the adb daemon restarts.
+	// Auto-recover from the Windows adb libusb hotplug bug ONLY when Kuaichuan started the ADB daemon itself.
+	// Note: compare usbTargetCount == 0 (never total targets) so an active wireless session never masks a plugged physical phone.
 	m.mu.Lock()
 	forceRefresh := m.forceADBRefresh
 	m.forceADBRefresh = false
 	lastSig := m.lastADBRefreshSig
 	lastAt := m.lastADBRefreshAt
 	attempts := m.adbRefreshAttempts
+	ownedADB := m.startedADB
 	m.mu.Unlock()
 
 	if !probe.HasADBInterface {
@@ -718,28 +965,30 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 			m.adbRefreshAttempts = 0
 			m.mu.Unlock()
 		}
-	} else if len(targets) == 0 {
-		sig := probe.ADBHardwareSig
-		if sig == "" {
-			sig = "present"
-		}
-		if sig != lastSig {
-			attempts = 0
-		}
-		shouldRetry := forceRefresh || sig != lastSig || (attempts < 2 && time.Since(lastAt) > 12*time.Second)
-		if shouldRetry {
-			m.mu.Lock()
-			m.lastADBRefreshSig = sig
-			m.lastADBRefreshAt = time.Now()
-			m.adbRefreshAttempts = attempts + 1
-			m.mu.Unlock()
+	} else if usbTargetCount == 0 {
+		if ownedADB {
+			sig := probe.ADBHardwareSig
+			if sig == "" {
+				sig = "present"
+			}
+			if sig != lastSig {
+				attempts = 0
+			}
+			shouldRetry := forceRefresh || sig != lastSig || (attempts < 2 && time.Since(lastAt) > 12*time.Second)
+			if shouldRetry {
+				m.mu.Lock()
+				m.lastADBRefreshSig = sig
+				m.lastADBRefreshAt = time.Now()
+				m.adbRefreshAttempts = attempts + 1
+				m.mu.Unlock()
 
-			m.restartADBServer(ctx, adbPath)
-			reCtx, reCancel := context.WithTimeout(ctx, 6*time.Second)
-			reOut, reErr := m.runner.Run(reCtx, adbPath, "devices", "-l")
-			reCancel()
-			if reErr == nil || strings.TrimSpace(reOut) != "" {
-				targets = ParseADBDevices(reOut)
+				m.restartADBServer(ctx, adbPath)
+				reCtx, reCancel := context.WithTimeout(ctx, 6*time.Second)
+				reOut, reErr := m.runner.Run(reCtx, adbPath, "devices", "-l")
+				reCancel()
+				if reErr == nil || strings.TrimSpace(reOut) != "" {
+					targets, _ = filterADB(ParseADBDevices(reOut))
+				}
 			}
 		}
 	} else if attempts > 0 {
@@ -747,18 +996,27 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 		m.adbRefreshAttempts = 0
 		m.mu.Unlock()
 	}
+
 	seen := make(map[string]bool, len(targets))
 	var result []DeviceSummary
 	var lastErr string
 
 	for _, tg := range targets {
+		if ctx.Err() != nil || m.currentConfigGen() != gen {
+			return nil, ""
+		}
 		seen[tg.Serial] = true
+		devTransport := ""
+		if tg.Transport == "tcp" {
+			devTransport = "wireless"
+		}
 		if tg.State != "connected" {
 			result = append(result, DeviceSummary{
-				Serial: tg.Serial,
-				Engine: "adb",
-				Model:  tg.Model,
-				State:  tg.State,
+				Serial:    tg.Serial,
+				Engine:    "adb",
+				Transport: devTransport,
+				Model:     tg.Model,
+				State:     tg.State,
 			})
 			continue
 		}
@@ -769,23 +1027,37 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 		lsOut, _ := m.runner.Run(lsCtx, adbPath, "-s", tg.Serial, "reverse", "--list")
 		lsCancel()
 
+		m.mu.RLock()
+		prevBinding, hadPrevBinding := m.activeADBTunnels[tg.Serial]
+		m.mu.RUnlock()
+
 		phonePort := prefPhonePort
 		tunnelOK := ParseADBReverseLSPair(lsOut, prefPhonePort, pcPort)
+		ownedTunnel := hadPrevBinding && prevBinding.owned && prevBinding.phonePort == prefPhonePort && prevBinding.pcPort == pcPort
 		if !tunnelOK && prefPhonePort != pcPort && ParseADBReverseLSPair(lsOut, pcPort, pcPort) {
 			phonePort = pcPort
 			tunnelOK = true
+			ownedTunnel = hadPrevBinding && prevBinding.owned && prevBinding.phonePort == pcPort && prevBinding.pcPort == pcPort
 		}
 
+		newlyCreated := false
 		if !tunnelOK {
 			tryPorts := []int{prefPhonePort}
 			if prefPhonePort != pcPort {
 				tryPorts = append(tryPorts, pcPort)
 			}
 			for _, candidateRemote := range tryPorts {
+				if ctx.Err() != nil || m.currentConfigGen() != gen {
+					return nil, ""
+				}
 				rSpec := fmt.Sprintf("tcp:%d", candidateRemote)
 				lSpec := fmt.Sprintf("tcp:%d", pcPort)
+				if existingLocal, occupied := ParseADBReverseRemoteTarget(lsOut, candidateRemote); occupied && existingLocal != lSpec {
+					lastErr = fmt.Sprintf("手机端口 %d 已被其他工具转发至 %s，无法占用", candidateRemote, existingLocal)
+					continue
+				}
 				rCtx, rCancel := context.WithTimeout(ctx, 5*time.Second)
-				rOut, rErr := m.runner.Run(rCtx, adbPath, "-s", tg.Serial, "reverse", rSpec, lSpec)
+				rOut, rErr := m.runner.Run(rCtx, adbPath, "-s", tg.Serial, "reverse", "--no-rebind", rSpec, lSpec)
 				rCancel()
 
 				lsCtx2, lsCancel2 := context.WithTimeout(ctx, 4*time.Second)
@@ -795,6 +1067,8 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 				if ParseADBReverseLSPair(lsOut2, candidateRemote, pcPort) || (rErr == nil && !strings.Contains(strings.ToLower(rOut), "error")) {
 					phonePort = candidateRemote
 					tunnelOK = true
+					ownedTunnel = true
+					newlyCreated = true
 					break
 				}
 				msg := strings.TrimSpace(rOut)
@@ -805,17 +1079,29 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 			}
 		}
 
+		if ctx.Err() != nil || m.currentConfigGen() != gen {
+			if newlyCreated {
+				rmCtx, rmCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+				m.removeOwnedADBTunnel(rmCtx, adbPath, tg.Serial, tunnelBinding{phonePort: phonePort, pcPort: pcPort, owned: true})
+				rmCancel()
+			}
+			return nil, ""
+		}
+
 		devState := "connected"
 		if !tunnelOK {
 			devState = "error"
 		} else {
 			m.mu.Lock()
-			m.activeADBTunnels[tg.Serial] = tunnelBinding{phonePort: phonePort, pcPort: pcPort}
+			if m.configGen == gen {
+				m.activeADBTunnels[tg.Serial] = tunnelBinding{phonePort: phonePort, pcPort: pcPort, owned: ownedTunnel}
+			}
 			m.mu.Unlock()
 		}
 		result = append(result, DeviceSummary{
 			Serial:       tg.Serial,
 			Engine:       "adb",
+			Transport:    devTransport,
 			Model:        tg.Model,
 			OSVersion:    info,
 			PhoneURL:     fmt.Sprintf("http://127.0.0.1:%d", phonePort),
@@ -825,16 +1111,21 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 		})
 	}
 
+	if m.currentConfigGen() != gen {
+		return nil, ""
+	}
 	// Prune cache/active entries for unplugged ADB devices.
 	m.mu.Lock()
-	for s := range m.adbInfoCache {
-		if !seen[s] {
-			delete(m.adbInfoCache, s)
+	if m.configGen == gen {
+		for s := range m.adbInfoCache {
+			if !seen[s] {
+				delete(m.adbInfoCache, s)
+			}
 		}
-	}
-	for s := range m.activeADBTunnels {
-		if !seen[s] {
-			delete(m.activeADBTunnels, s)
+		for s := range m.activeADBTunnels {
+			if !seen[s] {
+				delete(m.activeADBTunnels, s)
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -906,7 +1197,7 @@ func (m *Manager) buildAggregateStatus(
 			if !seenURL[u] {
 				seenURL[u] = true
 				base.PhoneURLs = append(base.PhoneURLs, PhoneEndpoint{
-					Label:       endpointLabel(d.Engine),
+					Label:       endpointLabel(d.Engine, d.Transport),
 					Engine:      d.Engine,
 					URL:         u,
 					CanAutoOpen: d.CanAutoOpen,
@@ -942,6 +1233,8 @@ func (m *Manager) buildAggregateStatus(
 				base.Message = "已通过 iPhone / iPad USB 网卡直连，用 Safari 扫码即可打开"
 			} else if active[0].Engine == "usb_net" {
 				base.Message = "已通过 USB 共享网卡直连，手机浏览器扫码即可打开"
+			} else if active[0].Transport == "wireless" {
+				base.Message = fmt.Sprintf("无线调试隧道已打通（%s），手机浏览器可直接访问", strings.ToUpper(active[0].Engine))
 			} else {
 				base.Message = fmt.Sprintf("USB 隧道已打通（%s），手机浏览器可直接访问", strings.ToUpper(active[0].Engine))
 			}
@@ -958,7 +1251,7 @@ func (m *Manager) buildAggregateStatus(
 				names = append(names, n)
 			}
 			base.OSVersion = fmt.Sprintf("已直连 %d 台手机 · %s", len(active), strings.Join(names, " / "))
-			base.Message = fmt.Sprintf("已同时为 %d 台手机打通 USB 通道", len(active))
+			base.Message = fmt.Sprintf("已同时为 %d 台手机打通传输通道", len(active))
 		}
 		return base
 	}
@@ -1011,7 +1304,14 @@ func (m *Manager) buildAggregateStatus(
 			base.OSVersion = "已插线 · 待开启 USB 调试"
 		}
 		if probe.HasADBInterface {
-			base.Message = "已检测到手机 USB 调试接口，正在自动重置 ADB 通道，请稍候 2 秒或点右上角刷新"
+			m.mu.RLock()
+			ownedADB := m.startedADB
+			m.mu.RUnlock()
+			if adbPath != "" && !ownedADB {
+				base.Message = "检测到外部 ADB 服务正在运行但未识别到此手机（可能未启用 ADB_LIBUSB），请先在外部工具中重启或关闭 ADB 后点刷新"
+			} else {
+				base.Message = "已检测到手机 USB 调试接口，正在自动重置 ADB 通道，请稍候 2 秒或点右上角刷新"
+			}
 		} else if probe.HasHDBOnly {
 			base.Message = "手机已插线，但当前仅开启了 HDB / 传输文件，未开启「USB 调试」（建议同时打开「仅充电模式下允许 ADB 调试」）；或在手机开启「USB 网络共享」免调试直连"
 		} else {
@@ -1037,15 +1337,21 @@ func (m *Manager) buildAggregateStatus(
 	return base
 }
 
-func endpointLabel(engine string) string {
+func endpointLabel(engine, transport string) string {
 	switch engine {
 	case "ios_usb":
 		return "iPhone USB"
 	case "usb_net":
 		return "USB 网卡"
 	case "hdc":
+		if transport == "wireless" {
+			return "HarmonyOS · 无线调试"
+		}
 		return "HarmonyOS · HDC"
 	case "adb":
+		if transport == "wireless" {
+			return "Android · 无线调试"
+		}
 		return "Android · ADB"
 	default:
 		return "USB"
@@ -1058,14 +1364,19 @@ func (m *Manager) ensureHDCServer(ctx context.Context, hdcPath string, forceChec
 	haveVer := m.hdcVersion != ""
 	m.mu.Unlock()
 
-	if (forceCheck || !alreadyStarted) && !m.runner.IsProcessRunning(ctx, filepath.Base(hdcPath)) {
-		sCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-		_, err := m.runner.Run(sCtx, hdcPath, "start")
-		cancel()
-		if err == nil {
-			m.mu.Lock()
-			m.startedHDC = true
-			m.mu.Unlock()
+	if forceCheck || !alreadyStarted {
+		chkCtx, chkCancel := context.WithTimeout(ctx, 3*time.Second)
+		running := m.runner.IsProcessRunning(chkCtx, filepath.Base(hdcPath))
+		chkCancel()
+		if !running {
+			sCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+			_, err := m.runner.Run(sCtx, hdcPath, "start")
+			cancel()
+			if err == nil {
+				m.mu.Lock()
+				m.startedHDC = true
+				m.mu.Unlock()
+			}
 		}
 	}
 
@@ -1087,11 +1398,14 @@ func (m *Manager) ensureADBServer(ctx context.Context, adbPath string) {
 	haveVer := m.adbVersion != ""
 	m.mu.Unlock()
 
-	if !m.runner.IsProcessRunning(ctx, filepath.Base(adbPath)) {
+	chkCtx, chkCancel := context.WithTimeout(ctx, 3*time.Second)
+	running := m.runner.IsProcessRunning(chkCtx, filepath.Base(adbPath))
+	chkCancel()
+	if !running {
 		sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, err := m.runner.Run(sCtx, adbPath, "start-server")
+		out, err := m.runner.Run(sCtx, adbPath, "start-server")
 		cancel()
-		if err == nil {
+		if err == nil && !strings.Contains(strings.ToLower(out), "already running") {
 			m.mu.Lock()
 			m.startedADB = true
 			m.mu.Unlock()
@@ -1118,13 +1432,22 @@ func (m *Manager) restartADBServer(ctx context.Context, adbPath string) {
 	kCancel()
 
 	sCtx, sCancel := context.WithTimeout(ctx, 10*time.Second)
-	_, err := m.runner.Run(sCtx, adbPath, "start-server")
+	out, err := m.runner.Run(sCtx, adbPath, "start-server")
 	sCancel()
-	if err == nil {
+	if err == nil && !strings.Contains(strings.ToLower(out), "already running") {
 		m.mu.Lock()
 		m.startedADB = true
 		m.mu.Unlock()
 	}
+}
+
+func isADBServerDown(out string, err error) bool {
+	combined := strings.ToLower(out)
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "cannot connect to daemon") ||
+		strings.Contains(combined, "daemon not running")
 }
 
 func isADBDaemonFault(out string, err error) bool {
@@ -1258,7 +1581,42 @@ func (m *Manager) setStatus(next Status) {
 	}
 }
 
-// ParseTargets parses the stdout of `hdc list targets`.
+// ClassifyHDCTarget classifies an HDC target serial and optional -v transport column as "usb", "tcp", or "emulator".
+func ClassifyHDCTarget(serial, modeCol string) string {
+	trimmed := strings.TrimSpace(serial)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "emulator-") {
+		return "emulator"
+	}
+	if host, portStr, err := net.SplitHostPort(trimmed); err == nil && portStr != "" {
+		if port, pErr := strconv.Atoi(portStr); pErr == nil && port > 0 && port <= 65535 {
+			h := strings.ToLower(strings.Trim(host, "[]"))
+			if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+				return "emulator"
+			}
+			return "tcp"
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(modeCol)) {
+	case "usb":
+		return "usb"
+	case "tcp", "uart", "bt":
+		return "tcp"
+	default:
+		return "usb"
+	}
+}
+
+func isHDCModeToken(tok string) bool {
+	switch strings.ToLower(strings.TrimSpace(tok)) {
+	case "usb", "tcp", "uart", "bt":
+		return true
+	default:
+		return false
+	}
+}
+
+// ParseTargets parses the stdout of `hdc list targets` or `hdc list targets -v`.
 func ParseTargets(out string) []Target {
 	var targets []Target
 	for _, rawLine := range strings.Split(out, "\n") {
@@ -1275,8 +1633,23 @@ func ParseTargets(out string) []Target {
 		}
 		serial := fields[0]
 		state := "connected"
+		modeCol := ""
+		statusToken := ""
 		if len(fields) > 1 {
-			statusRaw := strings.ToLower(fields[1])
+			if isHDCModeToken(fields[1]) {
+				modeCol = fields[1]
+				if len(fields) > 2 {
+					statusToken = fields[2]
+				}
+			} else {
+				statusToken = fields[1]
+				if len(fields) > 2 && isHDCModeToken(fields[2]) {
+					modeCol = fields[2]
+				}
+			}
+		}
+		if statusToken != "" {
+			statusRaw := strings.ToLower(statusToken)
 			switch {
 			case strings.Contains(statusRaw, "unauth"):
 				state = "unauthorized"
@@ -1288,7 +1661,11 @@ func ParseTargets(out string) []Target {
 				state = statusRaw
 			}
 		}
-		targets = append(targets, Target{Serial: serial, State: state})
+		targets = append(targets, Target{
+			Serial:    serial,
+			State:     state,
+			Transport: ClassifyHDCTarget(serial, modeCol),
+		})
 	}
 	return targets
 }
@@ -1300,6 +1677,12 @@ func ParseFportLS(out string, port int) bool {
 
 // ParseFportLSPair checks whether `hdc fport ls` output contains an active reverse tunnel mapping remotePort -> localPort.
 func ParseFportLSPair(out string, remotePort, localPort int) bool {
+	return ParseFportLSPairForDevice(out, "", remotePort, localPort)
+}
+
+// ParseFportLSPairForDevice checks whether `hdc fport ls` contains an active reverse tunnel
+// for the given target serial (if connectKey is present on the line) mapping remotePort -> localPort.
+func ParseFportLSPairForDevice(out, serial string, remotePort, localPort int) bool {
 	remoteSpec := fmt.Sprintf("tcp:%d", remotePort)
 	localSpec := fmt.Sprintf("tcp:%d", localPort)
 	for _, rawLine := range strings.Split(out, "\n") {
@@ -1313,6 +1696,9 @@ func ParseFportLSPair(out string, remotePort, localPort int) bool {
 		fields := strings.Fields(line)
 		for i := 0; i+1 < len(fields); i++ {
 			if fields[i] == remoteSpec && fields[i+1] == localSpec {
+				if serial != "" && i > 0 && !strings.EqualFold(fields[0], serial) {
+					break
+				}
 				return true
 			}
 		}

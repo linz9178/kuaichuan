@@ -2,10 +2,12 @@ package hdc
 
 import (
 	"context"
+	"net"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type mockCall struct {
@@ -301,9 +303,10 @@ func TestClassifyUSBNetAdapterAndAppleUSB(t *testing.T) {
 }
 
 func TestADBAutoRestartWhenWindowsSeesADBInterface(t *testing.T) {
+	// Self-started ADB daemon (running=false initially) SHOULD auto-restart on Windows libusb hotplug miss.
 	restarted := false
 	adbReverse := false
-	runner := &mockRunner{running: true}
+	runner := &mockRunner{running: false}
 	runner.handler = func(exe string, args []string) (string, error) {
 		cmd := strings.Join(args, " ")
 		switch {
@@ -311,6 +314,9 @@ func TestADBAutoRestartWhenWindowsSeesADBInterface(t *testing.T) {
 			restarted = true
 			return "", nil
 		case cmd == "start-server":
+			runner.mu.Lock()
+			runner.running = true
+			runner.mu.Unlock()
 			return "daemon started", nil
 		case cmd == "version":
 			return "Version 37.0.3-16887417\r\n", nil
@@ -329,7 +335,7 @@ func TestADBAutoRestartWhenWindowsSeesADBInterface(t *testing.T) {
 				return "UsbFfs tcp:18899 tcp:18899\r\n", nil
 			}
 			return "", nil
-		case strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18899"):
+		case strings.HasSuffix(cmd, "reverse --no-rebind tcp:18899 tcp:18899") || strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18899"):
 			adbReverse = true
 			return "18899\r\n", nil
 		}
@@ -354,8 +360,159 @@ func TestADBAutoRestartWhenWindowsSeesADBInterface(t *testing.T) {
 	mgr.poll(context.Background())
 	st := mgr.Status()
 	if !restarted || !adbReverse || st.State != StateConnected || st.Engine != "adb" {
-		t.Fatalf("expected automatic ADB restart & connection on hotplug miss, got restarted=%v reverse=%v st=%+v", restarted, adbReverse, st)
+		t.Fatalf("expected automatic ADB restart & connection for self-started ADB, got restarted=%v reverse=%v st=%+v", restarted, adbReverse, st)
 	}
+}
+
+func TestUSB02ExternalADBNotKilledOnHotplugOrAlreadyRunning(t *testing.T) {
+	killed := false
+	runner := &mockRunner{running: true}
+	runner.handler = func(exe string, args []string) (string, error) {
+		cmd := strings.Join(args, " ")
+		switch {
+		case cmd == "kill-server":
+			killed = true
+			return "", nil
+		case cmd == "start-server":
+			return "already running", nil
+		case cmd == "version":
+			return "Version 37.0.3-16887417\r\n", nil
+		case cmd == "devices -l":
+			return "List of devices attached\r\n\r\n", nil
+		}
+		return "", nil
+	}
+
+	fakeADB := t.TempDir() + `\adb.exe`
+	if err := os.WriteFile(fakeADB, []byte("adb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewDualManagerWithRunner(18899, "", fakeADB, runner, nil)
+	mgr.findHDCFn = func(string) string { return "" }
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{
+			PhoneUSB:        true,
+			PhoneName:       "DemoPhone",
+			HasADBInterface: true,
+			ADBHardwareSig:  `USB\VID_339B&PID_107F&MI_02\9&1234`,
+		}
+	})
+
+	mgr.poll(context.Background())
+	if killed {
+		t.Fatalf("external pre-existing ADB server must NEVER be killed automatically")
+	}
+	st := mgr.Status()
+	if st.State != StateNeedsSetup || !strings.Contains(st.Message, "外部 ADB") {
+		t.Fatalf("expected actionable external ADB message, got %+v", st)
+	}
+	mgr.Shutdown(context.Background())
+	if killed {
+		t.Fatalf("Shutdown must NEVER kill external ADB server")
+	}
+}
+
+func TestUSB05VerifyUSBNetAdapterPnPAndAntiSpoof(t *testing.T) {
+	// User-renamed LAN adapter and Apple wired USB Ethernet Adapter must be rejected by description filter.
+	if _, ok := ClassifyUSBNetAdapter("iPhone USB", "Intel(R) Ethernet Controller I225-V"); ok {
+		t.Fatalf("user-renamed LAN adapter must be rejected")
+	}
+	if _, ok := ClassifyUSBNetAdapter("以太网 2", "Apple USB Ethernet Adapter"); ok {
+		t.Fatalf("Apple wired USB Ethernet Adapter dongle must be rejected")
+	}
+
+	pnpCases := []struct {
+		name       string
+		candKind   string
+		pnpID      string
+		hasSibling bool
+		wantKind   string
+		wantOK     bool
+	}{
+		{"iPhone hotspot", "ios_usb", `USB\VID_05AC&PID_12A8&MI_05\8&1234`, false, "ios_usb", true},
+		{"Apple wired Ethernet dongle", "ios_usb", `USB\VID_05AC&PID_1402\00112233`, false, "", false},
+		{"Realtek USB-C NCM dock", "usb_net", `USB\VID_0BDA&PID_8153\000001`, false, "", false},
+		{"ASIX USB-C NCM dock", "usb_net", `USB\VID_0B95&PID_1790\000001`, false, "", false},
+		{"DisplayLink dock", "usb_net", `USB\VID_17E9&PID_6006\000001`, false, "", false},
+		{"Non-USB PCIe/Root NIC", "usb_net", `PCI\VEN_10EC&DEV_8125\0000`, false, "", false},
+		{"Empty PnP ID", "usb_net", "", false, "", false},
+		{"Unknown VID generic NCM without phone sibling", "usb_net", `USB\VID_9999&PID_0001\001`, false, "", false},
+		{"Unknown VID generic NCM WITH phone sibling", "usb_net", `USB\VID_9999&PID_0001&MI_00\001`, true, "usb_net", true},
+		{"Honor phone USB tethering", "usb_net", `USB\VID_339B&PID_107F&MI_00\9&1234`, false, "usb_net", true},
+		{"Xiaomi phone USB tethering", "usb_net", `USB\VID_2717&PID_FF80\9&1234`, false, "usb_net", true},
+	}
+	for _, tc := range pnpCases {
+		gotKind, gotOK := VerifyUSBNetAdapterPnP(tc.candKind, tc.pnpID, tc.hasSibling)
+		if gotKind != tc.wantKind || gotOK != tc.wantOK {
+			t.Fatalf("%s: VerifyUSBNetAdapterPnP(%q, %q, %v) = (%q, %v), want (%q, %v)",
+				tc.name, tc.candKind, tc.pnpID, tc.hasSibling, gotKind, gotOK, tc.wantKind, tc.wantOK)
+		}
+	}
+}
+
+func TestUSB06ShutdownCancelsInFlightPollBounded(t *testing.T) {
+	entered := make(chan struct{}, 1)
+	unblocked := make(chan struct{}, 1)
+	blockingRunner := &ctxBlockingRunner{
+		onRun: func(ctx context.Context, exe string, args []string) (string, error) {
+			if strings.Join(args, " ") == "list targets" {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				select {
+				case unblocked <- struct{}{}:
+				default:
+				}
+				return "", ctx.Err()
+			}
+			return "", nil
+		},
+	}
+
+	fakeHDC := t.TempDir() + `\hdc.exe`
+	if err := os.WriteFile(fakeHDC, []byte("hdc"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManagerWithRunner(18899, fakeHDC, blockingRunner, nil)
+	// Start with never-cancelled context.Background() (matching Wails OnStartup behavior).
+	mgr.Start(context.Background())
+
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for poll to enter hdc list targets")
+	}
+
+	start := time.Now()
+	shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	mgr.Shutdown(shutCtx)
+
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Shutdown took too long (%v); expected immediate loopCtx cancellation", elapsed)
+	}
+	select {
+	case <-unblocked:
+	default:
+		t.Fatalf("expected in-flight runner ctx to be cancelled by Shutdown")
+	}
+}
+
+type ctxBlockingRunner struct {
+	onRun func(ctx context.Context, exe string, args []string) (string, error)
+}
+
+func (r *ctxBlockingRunner) Run(ctx context.Context, exe string, args ...string) (string, error) {
+	if r.onRun != nil {
+		return r.onRun(ctx, exe, args)
+	}
+	return "", nil
+}
+
+func (r *ctxBlockingRunner) IsProcessRunning(ctx context.Context, processName string) bool {
+	return true
 }
 
 func TestPluggedAndroidPhoneWithoutUSBDebuggingShowsNeedsSetup(t *testing.T) {
@@ -478,7 +635,7 @@ func TestMultiEngineAutoPortCrossMappingAndOpenOnPhones(t *testing.T) {
 					return "UsbFfs tcp:18899 tcp:18905\r\n", nil
 				}
 				return "", nil
-			case strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18905"):
+			case strings.HasSuffix(cmd, "reverse --no-rebind tcp:18899 tcp:18905") || strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18905"):
 				adbReverse = true
 				return "", nil
 			case strings.Contains(cmd, "reverse --remove tcp:18899"):
@@ -610,5 +767,195 @@ func TestOpenURLDetectsExitZeroFailureAndStatusChangeOnURLDiff(t *testing.T) {
 	})
 	if changes != before+1 {
 		t.Fatalf("expected setStatus to detect PhoneURLs change even when len(Devices) unchanged, changes=%d before=%d", changes, before)
+	}
+}
+
+func TestUSB01MultiHDCTunnelMatchingAndUSB04EmulatorWirelessFilter(t *testing.T) {
+	// USB-01: connectKey matching differentiates devices in `hdc fport ls`.
+	multiLS := "HDC_DEV_1    tcp:18899 tcp:18899    [Reverse]\r\nHDC_DEV_2    tcp:19999 tcp:19999    [Reverse]\r\n"
+	if !ParseFportLSPairForDevice(multiLS, "HDC_DEV_1", 18899, 18899) {
+		t.Fatalf("expected HDC_DEV_1 matched")
+	}
+	if ParseFportLSPairForDevice(multiLS, "HDC_DEV_2", 18899, 18899) {
+		t.Fatalf("HDC_DEV_2 must NOT match HDC_DEV_1 reverse entry")
+	}
+
+	// USB-04: ADB classification (keeps WinUSB without `usb:`, drops emulators, separates wireless tcp).
+	adbOut := strings.Join([]string{
+		"List of devices attached",
+		"emulator-5554          device product:sdk_gphone",
+		"127.0.0.1:5555         device product:mumu",
+		"192.168.1.50:5555      device model:Pixel_Wifi",
+		"R5CW123456A            device model:Galaxy_S24",
+	}, "\n")
+	adbDevs := ParseADBDevices(adbOut)
+	if len(adbDevs) != 4 ||
+		adbDevs[0].Transport != "emulator" ||
+		adbDevs[1].Transport != "emulator" ||
+		adbDevs[2].Transport != "tcp" ||
+		adbDevs[3].Transport != "usb" {
+		t.Fatalf("unexpected ADB transport classification: %+v", adbDevs)
+	}
+
+	// HDC list targets -v transport classification.
+	hdcDevs := ParseTargets("HDC_USB_01\tUSB\tConnected\thost\n192.168.1.88:8710\tTCP\tConnected\thost\nemulator-5554\tConnected\n")
+	if len(hdcDevs) != 3 || hdcDevs[0].Transport != "usb" || hdcDevs[1].Transport != "tcp" || hdcDevs[2].Transport != "emulator" {
+		t.Fatalf("unexpected HDC transport classification: %+v", hdcDevs)
+	}
+
+	// End-to-end poll with AllowWirelessDebug=false vs true.
+	runner := &mockRunner{running: true}
+	runner.handler = func(exe string, args []string) (string, error) {
+		cmd := strings.Join(args, " ")
+		switch {
+		case cmd == "version":
+			return "Version 37.0.3\n", nil
+		case cmd == "devices -l":
+			return adbOut, nil
+		case strings.Contains(cmd, "reverse --list"):
+			return "UsbFfs tcp:18899 tcp:18899\n", nil
+		case strings.Contains(cmd, "ro.config.marketing_name"):
+			return "Phone\n", nil
+		case strings.Contains(cmd, "ro.build.display.id"):
+			return "Android 15\n", nil
+		}
+		return "", nil
+	}
+	fakeADB := t.TempDir() + `\adb.exe`
+	_ = os.WriteFile(fakeADB, []byte("adb"), 0o644)
+	mgr := NewDualManagerWithRunner(18899, "", fakeADB, runner, nil)
+	mgr.findHDCFn = func(string) string { return "" }
+
+	mgr.poll(context.Background())
+	stDefault := mgr.Status()
+	if len(stDefault.Devices) != 1 || stDefault.Devices[0].Serial != "R5CW123456A" {
+		t.Fatalf("default mode should expose only physical USB device, got %+v", stDefault.Devices)
+	}
+
+	mgr.SetAllowWirelessDebug(true)
+	mgr.poll(context.Background())
+	stWireless := mgr.Status()
+	if len(stWireless.Devices) != 2 {
+		t.Fatalf("wireless enabled should expose physical + wireless (still ignoring emulators), got %+v", stWireless.Devices)
+	}
+	if stWireless.Devices[0].Transport != "wireless" && stWireless.Devices[1].Transport != "wireless" {
+		t.Fatalf("expected wireless target tagged transport=wireless, got %+v", stWireless.Devices)
+	}
+}
+
+func TestUSB03ADBConflictSkipOwnedRemovalAndUSB07PrefPortGen(t *testing.T) {
+	removedPorts := []string{}
+	runner := &mockRunner{running: true}
+	lsOut := "UsbFfs tcp:18899 tcp:9999\n" // external tool holds 18899 -> 9999!
+	runner.handler = func(exe string, args []string) (string, error) {
+		cmd := strings.Join(args, " ")
+		switch {
+		case cmd == "version":
+			return "Version 37.0.3\n", nil
+		case cmd == "devices -l":
+			return "List of devices attached\nDEV_A device model:PhoneA\n", nil
+		case strings.Contains(cmd, "reverse --list"):
+			return lsOut, nil
+		case strings.Contains(cmd, "reverse --no-rebind tcp:18905 tcp:18905"):
+			lsOut += "UsbFfs tcp:18905 tcp:18905\n"
+			return "", nil
+		case strings.Contains(cmd, "reverse --remove"):
+			removedPorts = append(removedPorts, args[len(args)-1])
+			return "", nil
+		}
+		return "", nil
+	}
+	fakeADB := t.TempDir() + `\adb.exe`
+	_ = os.WriteFile(fakeADB, []byte("adb"), 0o644)
+	mgr := NewDualManagerWithRunner(18905, "", fakeADB, runner, nil)
+	mgr.findHDCFn = func(string) string { return "" }
+	mgr.SetPort(18905, 18899, true)
+
+	// 18899 is occupied by 9999, so USB-03 must skip 18899 (never clobber) and fall back to pcPort 18905.
+	mgr.poll(context.Background())
+	st := mgr.Status()
+	if !st.TunnelActive || st.PhoneURL != "http://127.0.0.1:18905" {
+		t.Fatalf("expected conflict-avoiding fallback to 18905, got %+v", st)
+	}
+
+	// Changing preferredPhonePort alone (while pcPort stays 18905) must still trigger tunnel cleanup & gen bump (USB-07).
+	mgr.SetPort(18905, 18900, true)
+	if len(removedPorts) != 1 || removedPorts[0] != "tcp:18905" {
+		t.Fatalf("expected owned tunnel tcp:18905 cleaned on prefPhonePort change, got %v", removedPorts)
+	}
+}
+
+func TestNET07USBNetBindFailureRetriesAndUSB08ProtocolProbe(t *testing.T) {
+	runner := &mockRunner{}
+	mgr := NewDualManagerWithRunner(18899, "", "", runner, nil)
+	mgr.findHDCFn = func(string) string { return "" }
+	mgr.findADBFn = func(string) string { return "" }
+
+	shouldBind := false
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{
+			AppleUSB: true,
+			Adapters: []USBNetAdapter{{
+				ID:          "ios-1",
+				Name:        "Apple USB",
+				Description: "Apple Mobile Device Ethernet",
+				IPv4:        "172.20.10.2",
+				Kind:        "ios_usb",
+			}},
+		}
+	})
+	mgr.SetUSBNetBinder(func(ips []string) []string {
+		if shouldBind {
+			return ips
+		}
+		return nil
+	})
+
+	mgr.poll(context.Background())
+	stFail := mgr.Status()
+	if stFail.State != StateError || stFail.TunnelActive || len(stFail.PhoneURLs) != 0 {
+		t.Fatalf("expected bind failure reported as error with no active PhoneURLs, got %+v", stFail)
+	}
+
+	shouldBind = true
+	mgr.poll(context.Background())
+	stOK := mgr.Status()
+	if stOK.State != StateConnected || !stOK.TunnelActive || stOK.PhoneURL != "http://172.20.10.2:18899" {
+		t.Fatalf("expected automatic recovery once USB-Net bind succeeds, got %+v", stOK)
+	}
+
+	// USB-08: protocol probe distinguishes non-ADB HTTP listener from real ADB smart-socket server.
+	nonADBLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nonADBLn.Close()
+	go func() {
+		conn, err := nonADBLn.Accept()
+		if err == nil {
+			_, _ = conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n"))
+			_ = conn.Close()
+		}
+	}()
+	if probeADBServerProtocol(nonADBLn.Addr().String()) {
+		t.Fatalf("HTTP server must NOT be misidentified as ADB daemon")
+	}
+
+	adbLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adbLn.Close()
+	go func() {
+		conn, err := adbLn.Accept()
+		if err == nil {
+			buf := make([]byte, 16)
+			_, _ = conn.Read(buf)
+			_, _ = conn.Write([]byte("OKAY00040029"))
+			_ = conn.Close()
+		}
+	}()
+	if !probeADBServerProtocol(adbLn.Addr().String()) {
+		t.Fatalf("valid ADB OKAY banner should be detected")
 	}
 }

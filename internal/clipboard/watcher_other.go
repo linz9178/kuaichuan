@@ -19,6 +19,11 @@ func (w *Watcher) ReadCurrent() (Payload, error) {
 	return Payload{}, errors.New("clipboard watcher unsupported on this OS")
 }
 
+// ReadFilesOnly is unsupported on non-Windows stubs.
+func (w *Watcher) ReadFilesOnly() ([]string, error) {
+	return nil, errors.New("clipboard watcher unsupported on this OS")
+}
+
 // WriteText is unsupported on non-Windows stubs.
 func (w *Watcher) WriteText(text string) error {
 	return errors.New("clipboard write unsupported on this OS")

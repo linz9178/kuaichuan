@@ -182,6 +182,11 @@
               <code class="mono guide-qr-url" id="guideQrUrl">http://127.0.0.1:18899</code>
               <button class="btn" id="guideOpenPhoneBtn" type="button" hidden>一键在手机打开</button>
             </div>
+            <div class="guide-pair-row" id="guidePairRow" hidden>
+              <span class="guide-pair-label">USB 网卡 6 位配对码</span>
+              <code class="mono guide-pair-code" id="guidePairCode">------</code>
+              <button class="btn btn-xs" id="copyPairCodeBtn" type="button">复制</button>
+            </div>
           </div>
         </div>
 
@@ -259,6 +264,13 @@
             </label>
           </div>
           <div class="field-hint">iPhone / iPad 与 USB 网络共享模式无需 adb 或 hdc，插线即用。</div>
+          <div class="field">
+            <span>USB 网卡安全访问密钥（扫码自动免输，手输 IP 时使用 6 位配对码）</span>
+            <div class="field-row">
+              <input id="cfgPairCode" type="text" readonly class="mono" value="------" />
+              <button class="btn" id="resetAuthBtn" type="button" title="生成新密钥并立即断开已配对的 USB 网卡手机会话">重置访问密钥</button>
+            </div>
+          </div>
         </div>
 
         <div class="settings-section">
@@ -303,6 +315,16 @@
               <span class="switch-track"></span>
             </span>
           </label>
+          <label class="switch-row">
+            <div>
+              <div class="switch-title">允许连接已配对的无线调试设备</div>
+              <div class="switch-desc">默认仅通过物理 USB 数据线直连（始终屏蔽模拟器）；开启后可识别 Wi-Fi 无线调试手机</div>
+            </div>
+            <span class="switch">
+              <input type="checkbox" id="prefAllowWireless" />
+              <span class="switch-track"></span>
+            </span>
+          </label>
         </div>
 
         <div class="settings-section">
@@ -332,7 +354,7 @@
       <div class="modal-foot space-between">
         <div class="foot-left">
           <button class="ghost-btn danger" id="quitAppBtn" type="button">完全退出程序</button>
-          <span class="version-tag mono" id="appVersionTag">v1.4.3</span>
+          <span class="version-tag mono" id="appVersionTag">v1.4.4</span>
         </div>
         <div class="foot-right">
           <button class="btn" id="resetAllSettingsBtn" type="button" title="将接收目录、端口、工具路径与自动化开关一键恢复为出厂默认值">恢复默认设置</button>

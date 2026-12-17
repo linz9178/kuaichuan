@@ -10,6 +10,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
+	"io"
 	"math/bits"
 	"os"
 	"path/filepath"
@@ -18,9 +19,22 @@ import (
 )
 
 const (
-	biRGB       = 0
-	biBitfields = 3
+	biRGB        = 0
+	biBitfields  = 3
+	maxDIBWidth  = 8192
+	maxDIBHeight = 8192
+	maxDIBPixels = 40_000_000
 )
+
+func checkDIBBounds(width, height int) error {
+	if width <= 0 || height <= 0 {
+		return errors.New("image has empty dimensions")
+	}
+	if width > maxDIBWidth || height > maxDIBHeight || int64(width)*int64(height) > maxDIBPixels {
+		return fmt.Errorf("image too large for CF_DIB: %dx%d", width, height)
+	}
+	return nil
+}
 
 // DecodeDIBToPNG converts Windows CF_DIB bytes (24-bit BGR or 32-bit BGRA) into PNG bytes.
 func DecodeDIBToPNG(dib []byte) ([]byte, error) {
@@ -159,11 +173,8 @@ func EncodeImageToDIB(img image.Image) ([]byte, error) {
 	b := img.Bounds()
 	width := b.Dx()
 	height := b.Dy()
-	if width <= 0 || height <= 0 {
-		return nil, errors.New("image has empty dimensions")
-	}
-	if width > 8192 || height > 8192 || int64(width)*int64(height) > 40_000_000 {
-		return nil, fmt.Errorf("image too large for CF_DIB: %dx%d", width, height)
+	if err := checkDIBBounds(width, height); err != nil {
+		return nil, err
 	}
 
 	stride := ((width*24 + 31) / 32) * 4
@@ -201,12 +212,24 @@ func EncodeImageToDIB(img image.Image) ([]byte, error) {
 }
 
 // EncodeFileToDIB decodes a local PNG/JPEG/GIF file into a Windows CF_DIB byte slice.
+// It inspects dimensions via image.DecodeConfig first so huge images/decompression bombs are rejected before pixel allocation.
 func EncodeFileToDIB(path string) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDIBBounds(cfg.Width, cfg.Height); err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
 
 	img, _, err := image.Decode(f)
 	if err != nil {

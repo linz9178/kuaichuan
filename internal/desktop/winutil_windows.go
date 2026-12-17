@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"unicode/utf16"
+	"unsafe"
 
 	toast "git.sr.ht/~jackmordaunt/go-toast/v2"
 	"golang.org/x/sys/windows/registry"
@@ -23,9 +24,111 @@ const (
 	runValueName  = "Kuaichuan"
 	toastAppID    = "USB 快传 · Kuaichuan"
 	sendToLnkName = "USB 快传.lnk"
+
+	monitorDefaultToNearest = 2
 )
 
-var toastInitOnce sync.Once
+var (
+	toastInitOnce sync.Once
+
+	procEnumWindows              = user32DLL.NewProc("EnumWindows")
+	procGetWindowThreadProcessId = user32DLL.NewProc("GetWindowThreadProcessId")
+	procIsWindowVisible          = user32DLL.NewProc("IsWindowVisible")
+	procGetWindowTextW           = user32DLL.NewProc("GetWindowTextW")
+	procGetWindowRect            = user32DLL.NewProc("GetWindowRect")
+	procMonitorFromWindow        = user32DLL.NewProc("MonitorFromWindow")
+	procGetMonitorInfoW          = user32DLL.NewProc("GetMonitorInfoW")
+	procGetDpiForWindow          = user32DLL.NewProc("GetDpiForWindow")
+)
+
+type winRect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type winMonitorInfo struct {
+	cbSize    uint32
+	rcMonitor winRect
+	rcWork    winRect
+	dwFlags   uint32
+}
+
+func getMiniModeTargetOffset(windowTitle string) (int, int, bool) {
+	pid := uint32(os.Getpid())
+	var exactHWND uintptr
+	var fallbackHWND uintptr
+
+	cb := syscall.NewCallback(func(hwnd, lParam uintptr) uintptr {
+		var wPid uint32
+		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&wPid)))
+		if wPid != pid {
+			return 1
+		}
+		vis, _, _ := procIsWindowVisible.Call(hwnd)
+		if vis == 0 {
+			return 1
+		}
+		var titleBuf [256]uint16
+		n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&titleBuf[0])), uintptr(len(titleBuf)))
+		title := syscall.UTF16ToString(titleBuf[:int(n)])
+		if windowTitle != "" && title == windowTitle {
+			exactHWND = hwnd
+			return 0
+		}
+		var r winRect
+		if ok, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r))); ok != 0 && (r.Right-r.Left) > 200 {
+			if fallbackHWND == 0 {
+				fallbackHWND = hwnd
+			}
+		}
+		return 1
+	})
+	procEnumWindows.Call(cb, 0)
+
+	hwnd := exactHWND
+	if hwnd == 0 {
+		hwnd = fallbackHWND
+	}
+	if hwnd == 0 {
+		return 0, 0, false
+	}
+
+	hMon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultToNearest)
+	if hMon == 0 {
+		return 0, 0, false
+	}
+	var mi winMonitorInfo
+	mi.cbSize = uint32(unsafe.Sizeof(mi))
+	ok, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	if ok == 0 {
+		return 0, 0, false
+	}
+
+	var wr winRect
+	okRect, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr)))
+	if okRect == 0 {
+		return 0, 0, false
+	}
+
+	dpi := 96
+	if procGetDpiForWindow.Find() == nil {
+		if d, _, _ := procGetDpiForWindow.Call(hwnd); d > 0 {
+			dpi = int(d)
+		}
+	}
+
+	workW := int(mi.rcWork.Right - mi.rcWork.Left)
+	workH := int(mi.rcWork.Bottom - mi.rcWork.Top)
+	winW := int(wr.Right - wr.Left)
+	winH := int(wr.Bottom - wr.Top)
+	if workW <= 0 || workH <= 0 {
+		return 0, 0, false
+	}
+	x, y := computeMiniWindowOffset(workW, workH, winW, winH, dpi)
+	return x, y, true
+}
 
 func sendToShortcutPath() (string, error) {
 	appData, err := os.UserConfigDir()

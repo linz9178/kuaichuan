@@ -60,9 +60,10 @@ var usbNetDenyTokens = []string{
 	"killer e",
 }
 
-// ClassifyUSBNetAdapter determines whether a Windows network adapter is a USB phone Ethernet interface
-// (iPhone/iPad Apple Mobile Device Ethernet, Android/HarmonyOS RNDIS or USB NCM/ECM) while strictly
-// rejecting Wi-Fi, regular PCIe Ethernet, VPN, proxy (CatBox/Clash/Wintun), and Hyper-V/WSL virtual adapters.
+// ClassifyUSBNetAdapter checks whether a Windows network adapter description is a candidate USB phone
+// Ethernet interface (iPhone/iPad Apple Mobile Device Ethernet, Android/HarmonyOS RNDIS or USB NCM/ECM)
+// while rejecting Wi-Fi, PCIe Ethernet, VPN, proxy (CatBox/Clash/Wintun), and Hyper-V/WSL virtual adapters.
+// On Windows, candidates are further hardware-verified via VerifyUSBNetAdapterPnP before binding listeners.
 func ClassifyUSBNetAdapter(friendlyName, description string) (string, bool) {
 	combined := strings.ToLower(strings.TrimSpace(friendlyName + " " + description))
 	if combined == "" {
@@ -74,32 +75,144 @@ func ClassifyUSBNetAdapter(friendlyName, description string) (string, bool) {
 		}
 	}
 
+	// Only match positive allow tokens against the OS driver Description (not user-editable FriendlyName)
+	// so renaming an ordinary LAN adapter to "iPhone USB" cannot bypass classification.
+	descLower := strings.ToLower(strings.TrimSpace(description))
+	if descLower == "" {
+		return "", false
+	}
+
+	// Exclude Apple's wired USB Ethernet Adapter dongle (VID_05AC&PID_1402), which is not an iPhone/iPad.
+	if strings.Contains(descLower, "apple usb ethernet adapter") {
+		return "", false
+	}
+
 	// Apple iPhone / iPad USB Ethernet (Personal Hotspot via USB / CDC-NCM).
-	if strings.Contains(combined, "apple mobile device ethernet") ||
-		strings.Contains(combined, "apple usb ethernet") ||
-		strings.Contains(combined, "appleusbethernet") ||
-		((strings.Contains(combined, "iphone") || strings.Contains(combined, "ipad")) &&
-			(strings.Contains(combined, "usb") || strings.Contains(combined, "ethernet") || strings.Contains(combined, "ncm"))) {
+	if strings.Contains(descLower, "apple mobile device ethernet") ||
+		strings.Contains(descLower, "appleusbethernet") ||
+		((strings.Contains(descLower, "iphone") || strings.Contains(descLower, "ipad")) &&
+			(strings.Contains(descLower, "usb") || strings.Contains(descLower, "ethernet") || strings.Contains(descLower, "ncm"))) {
 		return "ios_usb", true
 	}
 
 	// Universal phone USB Tethering (RNDIS / CDC-NCM / CDC-ECM).
-	if strings.Contains(combined, "remote ndis") ||
-		strings.Contains(combined, "rndis") ||
-		strings.Contains(combined, "usb ncm") ||
-		strings.Contains(combined, "usbncm") ||
-		strings.Contains(combined, "cdc ncm") ||
-		strings.Contains(combined, "ncm host") ||
-		strings.Contains(combined, "cdc ecm") ||
-		strings.Contains(combined, "usb ecm") {
+	if strings.Contains(descLower, "remote ndis") ||
+		strings.Contains(descLower, "rndis") ||
+		strings.Contains(descLower, "usb ncm") ||
+		strings.Contains(descLower, "usbncm") ||
+		strings.Contains(descLower, "cdc ncm") ||
+		strings.Contains(descLower, "ncm host") ||
+		strings.Contains(descLower, "cdc ecm") ||
+		strings.Contains(descLower, "usb ecm") {
 		return "usb_net", true
 	}
 
-	if strings.Contains(combined, "android") &&
-		(strings.Contains(combined, "usb") || strings.Contains(combined, "ethernet") || strings.Contains(combined, "network")) {
+	if strings.Contains(descLower, "android") &&
+		(strings.Contains(descLower, "usb") || strings.Contains(descLower, "ethernet") || strings.Contains(descLower, "network")) {
 		return "usb_net", true
 	}
 
+	return "", false
+}
+
+// wiredUSBNetChipVIDs are USB Vendor IDs belonging to standalone wired USB Ethernet dongles / Type-C docks
+// (frequently exposed on Windows 10/11 as "USB NCM Host Device") that must never be mistaken for smartphones.
+var wiredUSBNetChipVIDs = map[string]bool{
+	"0BDA": true, // Realtek (RTL8152/8153/8156 USB Ethernet)
+	"0B95": true, // ASIX (AX88179/AX88179A/AX88772 USB Ethernet)
+	"0424": true, // Microchip / SMSC (LAN7500/LAN7800/LAN9514)
+	"17E9": true, // DisplayLink docking stations
+	"2357": true, // TP-Link USB Ethernet
+	"2001": true, // D-Link USB Ethernet
+	"050D": true, // Belkin USB Ethernet
+	"13B1": true, // Linksys USB Ethernet
+	"413C": true, // Dell Docks / Ethernet
+	"03F0": true, // HP Docks / Ethernet
+	"8086": true, // Intel Ethernet
+	"0A5C": true, // Broadcom
+	"2ECA": true, // Marvell / Aquantia
+}
+
+// knownPhoneUSBVendorVIDs are USB Vendor IDs dedicated to smartphones / mobile chipsets whose
+// RNDIS/NCM interfaces represent phone USB tethering rather than wired LAN docks.
+var knownPhoneUSBVendorVIDs = map[string]bool{
+	"18D1": true, // Google / Android
+	"12D1": true, // Huawei
+	"339B": true, // Honor
+	"04E8": true, // Samsung Mobile
+	"2717": true, // Xiaomi / Redmi / POCO
+	"22D9": true, // OPPO / Realme / OnePlus
+	"2A70": true, // OnePlus
+	"2D95": true, // vivo / iQOO
+	"0FCE": true, // Sony Mobile
+	"22B8": true, // Motorola
+	"19D2": true, // ZTE / Nubia
+	"2A45": true, // Meizu
+	"2B0E": true, // Nothing
+	"0BB4": true, // HTC
+	"05C6": true, // Qualcomm mobile
+	"0E8D": true, // MediaTek mobile
+	"1782": true, // Unisoc / Spreadtrum
+	"1004": true, // LG Mobile
+	"2C7C": true, // Quectel / mobile modem
+}
+
+// extractUSBVIDPID parses 4-hex-digit VID and PID from a Windows USB PnP instance ID (e.g. USB\VID_05AC&PID_12A8\...).
+func extractUSBVIDPID(pnpInstanceID string) (vid, pid string, ok bool) {
+	upper := strings.ToUpper(strings.TrimSpace(pnpInstanceID))
+	if !strings.HasPrefix(upper, "USB\\") {
+		return "", "", false
+	}
+	vIdx := strings.Index(upper, "VID_")
+	if vIdx < 0 || vIdx+8 > len(upper) {
+		return "", "", false
+	}
+	vid = upper[vIdx+4 : vIdx+8]
+	pIdx := strings.Index(upper, "PID_")
+	if pIdx >= 0 && pIdx+8 <= len(upper) {
+		pid = upper[pIdx+4 : pIdx+8]
+	}
+	return vid, pid, true
+}
+
+func isAppleMobilePID(pid string) bool {
+	pid = strings.ToUpper(strings.TrimSpace(pid))
+	if strings.HasPrefix(pid, "129") || strings.HasPrefix(pid, "12A") {
+		return true
+	}
+	switch pid {
+	case "1901", "1902", "1903", "1904", "1905":
+		return true
+	}
+	return false
+}
+
+// VerifyUSBNetAdapterPnP confirms via Windows PnP hardware identity that a candidate network adapter
+// is genuinely a tethered smartphone rather than a USB-C dock, wired USB Ethernet dongle, or virtual NIC.
+func VerifyUSBNetAdapterPnP(candidateKind, pnpInstanceID string, hasPhoneSibling bool) (string, bool) {
+	vid, pid, ok := extractUSBVIDPID(pnpInstanceID)
+	if !ok {
+		return "", false
+	}
+	// Apple hardware: strictly require iPhone/iPad mobile PIDs; reject Apple USB Ethernet Adapter (PID_1402) etc.
+	if vid == "05AC" {
+		if isAppleMobilePID(pid) {
+			return "ios_usb", true
+		}
+		return "", false
+	}
+	if candidateKind == "ios_usb" {
+		return "", false
+	}
+	// Reject known wired USB Ethernet dongle / Type-C docking station chipsets.
+	if wiredUSBNetChipVIDs[vid] {
+		return "", false
+	}
+	// Positive smartphone confirmation: either a sibling PnP smartphone interface (MTP/ADB/HDC/HDB)
+	// on the same USB device or a recognized mobile vendor VID.
+	if hasPhoneSibling || knownPhoneUSBVendorVIDs[vid] {
+		return "usb_net", true
+	}
 	return "", false
 }
 
@@ -120,20 +233,8 @@ func IsValidUSBNetIPv4(raw string) bool {
 // (Apple VID 0x05AC with iOS mobile PIDs 0x1290-0x12AF or 0x1901-0x1905).
 func ParseAppleUSBDevicePresent(instanceIDs []string) bool {
 	for _, raw := range instanceIDs {
-		id := strings.ToUpper(strings.TrimSpace(raw))
-		if !strings.Contains(id, "VID_05AC") {
-			continue
-		}
-		idx := strings.Index(id, "PID_")
-		if idx < 0 || idx+8 > len(id) {
-			continue
-		}
-		pid := id[idx+4 : idx+8]
-		if strings.HasPrefix(pid, "129") || strings.HasPrefix(pid, "12A") {
-			return true
-		}
-		switch pid {
-		case "1901", "1902", "1903", "1904", "1905":
+		vid, pid, ok := extractUSBVIDPID(raw)
+		if ok && vid == "05AC" && isAppleMobilePID(pid) {
 			return true
 		}
 	}

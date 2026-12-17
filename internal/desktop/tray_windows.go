@@ -6,12 +6,14 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
 const (
 	wmDestroy       = 0x0002
 	wmClose         = 0x0010
+	wmCancelMode    = 0x001F
 	wmNull          = 0x0000
 	wmApp           = 0x8000
 	wmTray          = wmApp + 1
@@ -143,6 +145,7 @@ type Tray struct {
 	cb               TrayCallbacks
 	ready            chan struct{}
 	done             chan struct{}
+	active           bool
 	closed           bool
 }
 
@@ -200,9 +203,19 @@ func (t *Tray) run(iconPNG []byte, tooltip string) {
 	t.hIcon = hIcon
 	t.mu.Unlock()
 
+	added := false
 	if hwnd != 0 {
-		t.addIcon(tooltip)
+		for i := 0; i < 3; i++ {
+			if t.addIcon(tooltip) {
+				added = true
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
+	t.mu.Lock()
+	t.active = added
+	t.mu.Unlock()
 	close(t.ready)
 
 	if hwnd == 0 {
@@ -239,7 +252,7 @@ func loadTrayIcon(iconPNG []byte) uintptr {
 	return h
 }
 
-func (t *Tray) addIcon(tooltip string) {
+func (t *Tray) addIcon(tooltip string) bool {
 	var nid notifyIconDataW
 	nid.cbSize = uint32(unsafe.Sizeof(nid))
 	nid.hWnd = t.hwnd
@@ -248,7 +261,15 @@ func (t *Tray) addIcon(tooltip string) {
 	nid.uCallbackMessage = wmTray
 	nid.hIcon = t.hIcon
 	copyUTF16(nid.szTip[:], tooltip)
-	procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	ret, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+	return ret != 0
+}
+
+// Active reports whether the system tray icon is registered and available to restore the window.
+func (t *Tray) Active() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.hwnd != 0 && t.active && !t.closed
 }
 
 // ShowBalloon displays a fallback tray balloon notification if needed.
@@ -290,7 +311,7 @@ func (t *Tray) SetTooltip(tooltip string) {
 	procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
 }
 
-// Close removes the tray icon and exits the hidden message loop.
+// Close removes the tray icon and exits the hidden message loop cleanly.
 func (t *Tray) Close() {
 	t.mu.Lock()
 	if t.closed {
@@ -298,6 +319,7 @@ func (t *Tray) Close() {
 		return
 	}
 	t.closed = true
+	t.active = false
 	hwnd := t.hwnd
 	t.mu.Unlock()
 
@@ -307,9 +329,16 @@ func (t *Tray) Close() {
 		nid.hWnd = hwnd
 		nid.uID = 1
 		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
-		procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		_, _, _ = procPostMessageW.Call(hwnd, wmCancelMode, 0, 0)
+		ret, _, _ := procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		if ret == 0 {
+			return
+		}
 	}
-	<-t.done
+	select {
+	case <-t.done:
+	case <-time.After(2 * time.Second):
+	}
 }
 
 func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
@@ -319,12 +348,21 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	if t != nil && t.taskbarCreatedId != 0 && msg == t.taskbarCreatedId {
 		t.mu.Lock()
+		closed := t.closed
 		tip := t.tooltip
 		t.mu.Unlock()
+		if closed {
+			return 0
+		}
 		if tip == "" {
 			tip = "USB 快传 · Kuaichuan"
 		}
-		t.addIcon(tip)
+		added := t.addIcon(tip)
+		t.mu.Lock()
+		if !t.closed {
+			t.active = added
+		}
+		t.mu.Unlock()
 		return 0
 	}
 

@@ -13,11 +13,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/linz9178/kuaichuan/internal/config"
 	"github.com/linz9178/kuaichuan/internal/hdc"
 	"github.com/linz9178/kuaichuan/internal/store"
 )
@@ -362,5 +364,277 @@ func TestServerSecurityHeadersHEADAndMissingFiles(t *testing.T) {
 	}
 	if got, _ := st.GetItem(folderItem.ID); got.Picked {
 		t.Fatalf("vanished folder must not be marked picked")
+	}
+}
+
+func TestNET04SecurityHostOriginCSRFAndUSBNetAuth(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := store.NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mockFS := fstest.MapFS{
+		"index.html": {Data: []byte("<html>PWA</html>")},
+	}
+	srv := New(18899, 4, st, stubUSB{}, mockFS)
+	const testSecret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	srv.SetAuthSecret(testSecret)
+	srv.mu.Lock()
+	srv.allowedHosts["172.20.10.2"] = true
+	srv.mu.Unlock()
+	handler := srv.Handler()
+
+	// 1. DNS Rebinding: foreign Host header is rejected with 403.
+	reqHost := httptest.NewRequest(http.MethodGet, "http://evil.example:18899/api/v1/state", nil)
+	reqHost.Host = "evil.example:18899"
+	recHost := httptest.NewRecorder()
+	handler.ServeHTTP(recHost, reqHost)
+	if recHost.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign Host header, got %d", recHost.Code)
+	}
+
+	// 2. Cross-origin POST is rejected with 403 and does NOT mutate store.
+	reqOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18899/api/v1/text", strings.NewReader(`{"text":"evil"}`))
+	reqOrigin.Header.Set("Origin", "http://evil.example")
+	reqOrigin.Header.Set("Content-Type", "application/json")
+	recOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recOrigin, reqOrigin)
+	if recOrigin.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", recOrigin.Code)
+	}
+	if len(st.Items()) != 0 {
+		t.Fatalf("cross-origin POST must not mutate store")
+	}
+
+	// 3. CORS Simple Request CSRF (text/plain) is rejected with 415.
+	reqCSRF := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18899/api/v1/text", strings.NewReader(`{"text":"csrf"}`))
+	reqCSRF.Header.Set("Content-Type", "text/plain")
+	recCSRF := httptest.NewRecorder()
+	handler.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", recCSRF.Code)
+	}
+
+	// 4. ST-10 HTTP check: DELETE ?deleteFile=true removes card only and NEVER deletes file on disk.
+	imgIt, err := st.AddImageBytes("keep.png", "image/png", []byte{0x89, 0x50, 0x4E, 0x47}, store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqDel := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:18899/api/v1/items/"+imgIt.ID+"?deleteFile=true", nil)
+	recDel := httptest.NewRecorder()
+	handler.ServeHTTP(recDel, reqDel)
+	if recDel.Code != http.StatusOK {
+		t.Fatalf("expected 200 on DELETE, got %d", recDel.Code)
+	}
+	if _, err := os.Stat(imgIt.LocalPath); err != nil {
+		t.Fatalf("HTTP DELETE must never delete files from PC disk: %v", err)
+	}
+
+	// 5. Non-loopback USB-Net requests require QR token / 6-digit pair code cookie.
+	usbLocalAddr := &net.TCPAddr{IP: net.ParseIP("172.20.10.2"), Port: 18899}
+	newUSBReq := func(method, target string, body io.Reader) *http.Request {
+		r := httptest.NewRequest(method, target, body)
+		r.Host = "172.20.10.2:18899"
+		r.RemoteAddr = "172.20.10.1:54321"
+		return r.WithContext(context.WithValue(r.Context(), http.LocalAddrContextKey, usbLocalAddr))
+	}
+
+	// 5a. Unauthenticated /api/v1/state -> 401.
+	recUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recUnauth, newUSBReq(http.MethodGet, "http://172.20.10.2:18899/api/v1/state", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated USB-Net state request, got %d", recUnauth.Code)
+	}
+
+	// 5b. Unauthenticated /api/v1/health -> 200 with authRequired=true, authorized=false and no sensitive fields.
+	recHealth := httptest.NewRecorder()
+	handler.ServeHTTP(recHealth, newUSBReq(http.MethodGet, "http://172.20.10.2:18899/api/v1/health", nil))
+	if recHealth.Code != http.StatusOK || !strings.Contains(recHealth.Body.String(), `"authRequired":true`) || strings.Contains(recHealth.Body.String(), "receiveDir") {
+		t.Fatalf("unexpected USB-Net health payload: code=%d body=%s", recHealth.Code, recHealth.Body.String())
+	}
+
+	// 5c. QR auto-pairing GET /?k=<token> -> 302 to / with HttpOnly session cookie.
+	qrTok := config.DeriveQRToken(testSecret)
+	recQR := httptest.NewRecorder()
+	handler.ServeHTTP(recQR, newUSBReq(http.MethodGet, "http://172.20.10.2:18899/?k="+qrTok, nil))
+	if recQR.Code != http.StatusFound || recQR.Header().Get("Location") != "/" {
+		t.Fatalf("expected 302 redirect stripping QR token, got code=%d loc=%q", recQR.Code, recQR.Header().Get("Location"))
+	}
+	cookies := recQR.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != sessionCookieName || !cookies[0].HttpOnly {
+		t.Fatalf("expected HttpOnly session cookie from QR exchange, got %+v", cookies)
+	}
+
+	// 5d. Authorized state call succeeds and redacts ReceiveDir / HDCPath / DeviceID.
+	reqAuthed := newUSBReq(http.MethodGet, "http://172.20.10.2:18899/api/v1/state", nil)
+	reqAuthed.AddCookie(cookies[0])
+	recAuthed := httptest.NewRecorder()
+	handler.ServeHTTP(recAuthed, reqAuthed)
+	if recAuthed.Code != http.StatusOK {
+		t.Fatalf("expected 200 for authorized USB-Net state, got %d", recAuthed.Code)
+	}
+	stateBody := recAuthed.Body.String()
+	for _, forbidden := range []string{"receiveDir", "hdcPath", "adbPath", "TEST_USB_DEV_01"} {
+		if strings.Contains(stateBody, forbidden) {
+			t.Fatalf("public mobile state leaked desktop field %q: %s", forbidden, stateBody)
+		}
+	}
+
+	// 5e. 6-digit pair code rate limit + valid exchange.
+	for i := 0; i < 5; i++ {
+		r := newUSBReq(http.MethodPost, "http://172.20.10.2:18899/api/v1/auth/pair", strings.NewReader(`{"code":"000000"}`))
+		r.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on wrong pair code attempt %d, got %d", i+1, rec.Code)
+		}
+	}
+	rBlocked := newUSBReq(http.MethodPost, "http://172.20.10.2:18899/api/v1/auth/pair", strings.NewReader(`{"code":"000000"}`))
+	rBlocked.Header.Set("Content-Type", "application/json")
+	recBlocked := httptest.NewRecorder()
+	handler.ServeHTTP(recBlocked, rBlocked)
+	if recBlocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 after 5 failed pair attempts, got %d", recBlocked.Code)
+	}
+
+	pairCode := config.DerivePairCode(testSecret)
+	rPairOK := newUSBReq(http.MethodPost, "http://172.20.10.2:18899/api/v1/auth/pair", strings.NewReader(fmt.Sprintf(`{"code":"%s"}`, pairCode)))
+	rPairOK.RemoteAddr = "172.20.10.3:54321"
+	rPairOK.Header.Set("Content-Type", "application/json")
+	recPairOK := httptest.NewRecorder()
+	handler.ServeHTTP(recPairOK, rPairOK)
+	if recPairOK.Code != http.StatusOK || len(recPairOK.Result().Cookies()) == 0 {
+		t.Fatalf("expected 200 + session cookie on valid pair code, got code=%d cookies=%+v", recPairOK.Code, recPairOK.Result().Cookies())
+	}
+
+	// 5f. Rotating secret immediately invalidates previous cookie.
+	srv.RotateAuthSecret("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+	reqStale := newUSBReq(http.MethodGet, "http://172.20.10.2:18899/api/v1/state", nil)
+	reqStale.AddCookie(cookies[0])
+	recStale := httptest.NewRecorder()
+	handler.ServeHTTP(recStale, reqStale)
+	if recStale.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after RotateAuthSecret, got %d", recStale.Code)
+	}
+}
+
+func TestNET03PickAccuracyNET05ConcurrencyNET06RestartAndST05HTTPGuard(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := store.NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := New(0, 4, st, stubUSB{}, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	// NET-03: Range probe bytes=0-1 must NOT mark item picked; full 200 or suffix tail range DOES mark picked.
+	samplePath := filepath.Join(t.TempDir(), "probe_test.bin")
+	if err := os.WriteFile(samplePath, bytes.Repeat([]byte("X"), 1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	it, err := st.AddLocalPath(samplePath, store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", srv.Port())
+	reqProbe, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/items/"+it.ID+"/download", nil)
+	reqProbe.Header.Set("Range", "bytes=0-1")
+	respProbe, err := (&http.Client{}).Do(reqProbe)
+	if err != nil || respProbe.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 probe, got %v err=%v", respProbe, err)
+	}
+	_, _ = io.ReadAll(respProbe.Body)
+	respProbe.Body.Close()
+	if got, _ := st.GetItem(it.ID); got.Picked {
+		t.Fatalf("bytes=0-1 probe must NOT mark item picked")
+	}
+
+	reqTail, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/items/"+it.ID+"/download", nil)
+	reqTail.Header.Set("Range", "bytes=2-1023")
+	respTail, err := (&http.Client{}).Do(reqTail)
+	if err != nil || respTail.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 tail, got %v err=%v", respTail, err)
+	}
+	_, _ = io.ReadAll(respTail.Body)
+	respTail.Body.Close()
+	if got, _ := st.GetItem(it.ID); !got.Picked {
+		t.Fatalf("completing final byte range 2-1023 should mark item picked")
+	}
+
+	// ST-05 HTTP guard: tiny chunkSize < 64KB rejected cleanly.
+	tinyInit, err := http.Post(baseURL+"/api/v1/uploads/init", "application/json", strings.NewReader(`{"clientId":"c","filename":"a.bin","size":102400,"chunkSize":64}`))
+	if err != nil || tinyInit.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for chunkSize < 64KB, got %v err=%v", tinyInit, err)
+	}
+	tinyInit.Body.Close()
+
+	// USB-08: Restart rejects reserved ADB/HDC ports 5037 and 8710.
+	for _, rp := range []int{5037, 8710} {
+		if _, _, err := srv.Restart(rp); err == nil {
+			t.Fatalf("expected Restart(%d) rejected", rp)
+		}
+	}
+
+	// NET-06: WS receives server_restarted and closes on port change.
+	wsURL := fmt.Sprintf("ws://127.0.0.1:%d/api/v1/ws", srv.Port())
+	wsConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.Close()
+
+	newPort, _, err := srv.Restart(srv.Port() + 2)
+	if err != nil {
+		t.Fatalf("Restart failed: %v", err)
+	}
+	_ = wsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, rawWS, err := wsConn.ReadMessage()
+	if err != nil || !strings.Contains(string(rawWS), "server_restarted") {
+		t.Fatalf("expected server_restarted WS broadcast, got %q err=%v", string(rawWS), err)
+	}
+
+	// NET-05: Concurrent SyncUSBNetIPs + Restart + Shutdown leaves zero leaked listeners.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			srv.SyncUSBNetIPs([]string{"172.20.10.99", "192.168.42.99"})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 3; i++ {
+			_, _, _ = srv.Restart(newPort + i + 1)
+		}
+	}()
+	wg.Wait()
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutCancel()
+	if err := srv.Shutdown(shutCtx); err != nil {
+		t.Fatalf("Shutdown failed: %v", err)
+	}
+	srv.mu.RLock()
+	leftover := len(srv.extraListeners)
+	closed := srv.closed
+	srv.mu.RUnlock()
+	if !closed || leftover != 0 || srv.hub == nil {
+		t.Fatalf("expected clean shutdown with zero extra listeners, closed=%v leftover=%d", closed, leftover)
+	}
+	if activeAfter := srv.SyncUSBNetIPs([]string{"172.20.10.2"}); len(activeAfter) != 0 {
+		t.Fatalf("SyncUSBNetIPs after Shutdown must not open listeners, got %v", activeAfter)
 	}
 }

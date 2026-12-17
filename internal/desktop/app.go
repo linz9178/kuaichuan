@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image/color"
 	"io/fs"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -36,8 +37,10 @@ type StateSnapshot struct {
 	Version      string                 `json:"version"`
 	USB          hdc.Status             `json:"usb"`
 	Items        []store.Item           `json:"items"`
+	ItemsVersion uint64                 `json:"itemsVersion"`
 	Uploads      []store.UploadProgress `json:"uploads"`
 	Config       config.Config          `json:"config"`
+	PairCode     string                 `json:"pairCode,omitempty"`
 	MiniMode     bool                   `json:"miniMode"`
 	Integrations SystemIntegrations     `json:"integrations"`
 	ServerError  string                 `json:"serverError,omitempty"`
@@ -46,6 +49,7 @@ type StateSnapshot struct {
 // DesktopEvent is pushed to the Wails WebView via runtime.EventsEmit.
 type DesktopEvent struct {
 	Type     string                `json:"type"`
+	Version  uint64                `json:"version,omitempty"`
 	USB      *hdc.Status           `json:"usb,omitempty"`
 	Item     *store.Item           `json:"item,omitempty"`
 	ItemID   string                `json:"itemId,omitempty"`
@@ -55,34 +59,58 @@ type DesktopEvent struct {
 
 // App binds backend capabilities into the Wails v2 desktop window.
 type App struct {
-	mu           sync.RWMutex
-	ctx          context.Context
-	cfg          config.Config
-	cfgPath      string
-	hdcMgr       *hdc.Manager
-	storeMgr     *store.Store
-	srv          *server.Server
-	clipWatcher  *clipboard.Watcher
-	tray         *Tray
-	trayIconPNG  []byte
-	fontsFS      fs.FS
-	initialPaths []string
-	miniMode     bool
-	quitting     bool
-	serverError  string
+	mu            sync.RWMutex
+	cfgSaveMu     sync.Mutex
+	winMu         sync.Mutex
+	ctx           context.Context
+	cfg           config.Config
+	cfgPath       string
+	hdcMgr        *hdc.Manager
+	storeMgr      *store.Store
+	srv           *server.Server
+	clipWatcher   *clipboard.Watcher
+	tray          *Tray
+	trayIconPNG   []byte
+	fontsFS       fs.FS
+	initialPaths  []string
+	miniMode      bool
+	quitting      bool
+	shuttingDown  bool
+	startupCancel context.CancelFunc
+	startupDone   chan struct{}
+	serverError   string
+
+	secondInstMu     sync.Mutex
+	secondInstCond   *sync.Cond
+	secondInstQueue  []options.SecondInstanceData
+	secondInstClosed bool
+	secondInstWG     sync.WaitGroup
 }
 
 // NewApp wires config, store, hdc watchdog, clipboard watcher, and the loopback transfer server.
 func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, trayIconPNG []byte, initialPaths []string) (*App, error) {
+	needPersistSecret := strings.TrimSpace(cfg.AuthSecret) == ""
+	normCfg := cfg.Normalize()
+	if needPersistSecret && cfgPath != "" {
+		_ = config.Save(cfgPath, normCfg)
+	}
 	app := &App{
-		cfg:          cfg.Normalize(),
+		cfg:          normCfg,
 		cfgPath:      cfgPath,
 		trayIconPNG:  trayIconPNG,
 		fontsFS:      fontsFS,
 		initialPaths: initialPaths,
 	}
+	app.secondInstCond = sync.NewCond(&app.secondInstMu)
+	app.secondInstWG.Add(1)
+	go app.runSecondInstanceWorker()
 
-	st, err := store.NewStore(app.cfg.ReceiveDir, func(evt store.Event) {
+	indexPath := ""
+	if strings.TrimSpace(cfgPath) != "" {
+		indexPath = filepath.Join(filepath.Dir(cfgPath), "items.json")
+	}
+
+	st, err := store.NewStoreWithIndex(app.cfg.ReceiveDir, indexPath, func(evt store.Event) {
 		app.handleStoreEvent(evt)
 	})
 	if err != nil {
@@ -90,7 +118,7 @@ func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, tr
 		// fall back cleanly to the default C-drive Downloads\Kuaichuan folder and inform the user.
 		fallbackDir := config.Default().ReceiveDir
 		if fallbackDir != app.cfg.ReceiveDir {
-			if stFallback, err2 := store.NewStore(fallbackDir, func(evt store.Event) {
+			if stFallback, err2 := store.NewStoreWithIndex(fallbackDir, indexPath, func(evt store.Event) {
 				app.handleStoreEvent(evt)
 			}); err2 == nil {
 				app.serverError = fmt.Sprintf("原接收目录 %s 暂不可访问，已临时回退至默认目录 %s（可在偏好设置中重新指定）", app.cfg.ReceiveDir, fallbackDir)
@@ -112,50 +140,90 @@ func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, tr
 	app.hdcMgr = hdc.NewDualManager(initialPort, app.cfg.HDCPath, app.cfg.ADBPath, func(st hdc.Status) {
 		app.handleUSBChange(st)
 	})
+	app.hdcMgr.SetAllowWirelessDebug(app.cfg.AllowWirelessDebug)
 	app.srv = server.New(app.cfg.Port, app.cfg.ChunkSizeMB, app.storeMgr, app.hdcMgr, mobileFS)
+	app.srv.SetAuthSecret(app.cfg.AuthSecret)
 	if fontsFS != nil {
 		app.srv.SetFontsFS(fontsFS)
 	}
+	app.hdcMgr.SetUSBNetBinder(app.srv.SyncUSBNetIPs)
 	app.clipWatcher = clipboard.NewWatcher(app.cfg.AutoSyncPCClipboard, func(p clipboard.Payload) {
 		app.handleClipboardPayload(p)
 	})
 	return app, nil
 }
 
+func (a *App) getTray() *Tray {
+	a.mu.RLock()
+	tr := a.tray
+	a.mu.RUnlock()
+	return tr
+}
+
 // Startup starts the loopback USB server, hdc watchdog, clipboard watcher, tray icon, and file-drop handler.
 func (a *App) Startup(ctx context.Context) {
 	a.mu.Lock()
+	if a.shuttingDown {
+		a.mu.Unlock()
+		return
+	}
+	startCtx, startCancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	a.ctx = ctx
+	a.startupCancel = startCancel
+	a.startupDone = done
+	initialPaths := append([]string(nil), a.initialPaths...)
 	a.mu.Unlock()
 
-	a.tray = NewTray(a.trayIconPNG, "USB 快传 · Kuaichuan", TrayCallbacks{
+	defer func() {
+		startCancel()
+		close(done)
+	}()
+
+	tray := NewTray(a.trayIconPNG, "USB 快传 · Kuaichuan", TrayCallbacks{
 		OnShow: a.ShowWindow,
 		OnToggleMini: func() {
 			a.ShowWindow()
-			a.mu.RLock()
-			next := !a.miniMode
-			a.mu.RUnlock()
-			a.ToggleMiniMode(next)
+			a.ToggleMiniModeFlip()
 		},
 		OnOpenDir:   func() { _ = a.OpenReceiveDir() },
 		OnReconnect: func() { a.ReconnectUSB() },
 		OnQuit:      a.QuitApp,
 	})
 
+	a.mu.Lock()
+	shutting := a.shuttingDown
+	if !shutting {
+		a.tray = tray
+	}
+	a.mu.Unlock()
+	if shutting {
+		tray.Close()
+		return
+	}
+
 	if err := a.srv.Start(); err != nil {
 		a.mu.Lock()
 		a.serverError = fmt.Sprintf("本地传输服务启动失败：%v（可在偏好设置中更换端口）", err)
 		a.mu.Unlock()
 	} else {
+		a.mu.RLock()
 		prefPhonePort := a.cfg.Port
+		a.mu.RUnlock()
 		if prefPhonePort == config.AutoPort {
 			prefPhonePort = config.DefaultPort
 		}
 		a.hdcMgr.SetPort(a.srv.Port(), prefPhonePort, a.srv.AutoAssigned())
 	}
 
-	a.hdcMgr.Start(ctx)
+	a.mu.RLock()
+	if a.shuttingDown {
+		a.mu.RUnlock()
+		return
+	}
+	a.hdcMgr.Start(startCtx)
 	a.clipWatcher.Start()
+	a.mu.RUnlock()
 
 	runtime.OnFileDrop(ctx, func(x, y int, paths []string) {
 		if len(paths) > 0 {
@@ -163,16 +231,56 @@ func (a *App) Startup(ctx context.Context) {
 		}
 	})
 
-	if len(a.initialPaths) > 0 {
-		added, _ := a.AddPaths(a.initialPaths)
-		if len(added) > 0 {
-			a.notify("已加入 USB 快传", fmt.Sprintf("已添加 %d 项，手机端可立即取用", len(added)))
-		}
+	if len(initialPaths) > 0 {
+		go func(paths []string) {
+			if startCtx.Err() != nil {
+				return
+			}
+			added, _ := a.AddPaths(paths)
+			if len(added) > 0 && startCtx.Err() == nil {
+				a.notify("已加入 USB 快传", fmt.Sprintf("已添加 %d 项，手机端可立即取用", len(added)))
+			}
+		}(initialPaths)
 	}
 }
 
 // OnSecondInstance handles launching a second exe (e.g. via Windows Right-Click SendTo or double-click).
+// It copies the arguments and enqueues immediately so Wails's capacity-1 single-instance channel and
+// Win32 WM_COPYDATA UI message loop can never block or AB-BA deadlock on slow folder scans or ShowWindow.
 func (a *App) OnSecondInstance(data options.SecondInstanceData) {
+	cp := options.SecondInstanceData{
+		Args:             append([]string(nil), data.Args...),
+		WorkingDirectory: data.WorkingDirectory,
+	}
+	a.secondInstMu.Lock()
+	if !a.secondInstClosed {
+		a.secondInstQueue = append(a.secondInstQueue, cp)
+		a.secondInstCond.Signal()
+	}
+	a.secondInstMu.Unlock()
+}
+
+func (a *App) runSecondInstanceWorker() {
+	defer a.secondInstWG.Done()
+	for {
+		a.secondInstMu.Lock()
+		for len(a.secondInstQueue) == 0 && !a.secondInstClosed {
+			a.secondInstCond.Wait()
+		}
+		if len(a.secondInstQueue) == 0 && a.secondInstClosed {
+			a.secondInstMu.Unlock()
+			return
+		}
+		item := a.secondInstQueue[0]
+		a.secondInstQueue[0] = options.SecondInstanceData{}
+		a.secondInstQueue = a.secondInstQueue[1:]
+		a.secondInstMu.Unlock()
+
+		a.processSecondInstance(item)
+	}
+}
+
+func (a *App) processSecondInstance(data options.SecondInstanceData) {
 	var paths []string
 	for _, arg := range data.Args {
 		p := strings.TrimSpace(arg)
@@ -196,14 +304,15 @@ func (a *App) OnSecondInstance(data options.SecondInstanceData) {
 	a.ShowWindow()
 }
 
-// BeforeClose hides the window to the Windows system tray when MinimizeToTray is enabled.
+// BeforeClose hides the window to the Windows system tray when MinimizeToTray is enabled and tray is active.
 func (a *App) BeforeClose(ctx context.Context) bool {
 	a.mu.RLock()
 	minimize := a.cfg.MinimizeToTray
 	quitting := a.quitting
+	tray := a.tray
 	a.mu.RUnlock()
 
-	if minimize && !quitting {
+	if minimize && !quitting && tray != nil && tray.Active() {
 		runtime.WindowHide(ctx)
 		return true
 	}
@@ -214,11 +323,45 @@ func (a *App) BeforeClose(ctx context.Context) bool {
 func (a *App) Shutdown(ctx context.Context) {
 	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+
+	a.mu.Lock()
+	a.shuttingDown = true
+	startCancel := a.startupCancel
+	startDone := a.startupDone
+	tray := a.tray
+	a.tray = nil
+	a.mu.Unlock()
+
+	if startCancel != nil {
+		startCancel()
+	}
+
+	a.secondInstMu.Lock()
+	a.secondInstClosed = true
+	a.secondInstQueue = nil
+	if a.secondInstCond != nil {
+		a.secondInstCond.Broadcast()
+	}
+	a.secondInstMu.Unlock()
+
+	if startDone != nil {
+		select {
+		case <-startDone:
+		case <-time.After(1500 * time.Millisecond):
+		}
+		a.mu.Lock()
+		if tray == nil && a.tray != nil {
+			tray = a.tray
+			a.tray = nil
+		}
+		a.mu.Unlock()
+	}
+
 	if a.clipWatcher != nil {
 		a.clipWatcher.Stop()
 	}
-	if a.tray != nil {
-		a.tray.Close()
+	if tray != nil {
+		tray.Close()
 	}
 	if a.srv != nil {
 		_ = a.srv.Shutdown(shutCtx)
@@ -228,6 +371,16 @@ func (a *App) Shutdown(ctx context.Context) {
 	}
 	if a.storeMgr != nil {
 		a.storeMgr.Close()
+	}
+
+	workerDone := make(chan struct{})
+	go func() {
+		a.secondInstWG.Wait()
+		close(workerDone)
+	}()
+	select {
+	case <-workerDone:
+	case <-shutCtx.Done():
 	}
 }
 
@@ -254,8 +407,25 @@ func (a *App) QuitApp() {
 	}
 }
 
+// ToggleMiniModeFlip atomically flips mini mode state under winMu (used by system tray shortcut).
+func (a *App) ToggleMiniModeFlip() bool {
+	a.winMu.Lock()
+	defer a.winMu.Unlock()
+
+	a.mu.RLock()
+	next := !a.miniMode
+	a.mu.RUnlock()
+	return a.toggleMiniModeLocked(next)
+}
+
 // ToggleMiniMode switches between the full editorial window and the right-edge docked mini shelf.
 func (a *App) ToggleMiniMode(mini bool) bool {
+	a.winMu.Lock()
+	defer a.winMu.Unlock()
+	return a.toggleMiniModeLocked(mini)
+}
+
+func (a *App) toggleMiniModeLocked(mini bool) bool {
 	a.mu.Lock()
 	a.miniMode = mini
 	ctx := a.ctx
@@ -266,7 +436,9 @@ func (a *App) ToggleMiniMode(mini bool) bool {
 			runtime.WindowSetMinSize(ctx, 320, 440)
 			runtime.WindowSetSize(ctx, 352, 600)
 			runtime.WindowSetAlwaysOnTop(ctx, true)
-			if screens, err := runtime.ScreenGetAll(ctx); err == nil && len(screens) > 0 {
+			if x, y, ok := getMiniModeTargetOffset("USB 快传 · Kuaichuan"); ok {
+				runtime.WindowSetPosition(ctx, x, y)
+			} else if screens, err := runtime.ScreenGetAll(ctx); err == nil && len(screens) > 0 {
 				target := screens[0]
 				for _, sc := range screens {
 					if sc.IsCurrent {
@@ -274,20 +446,26 @@ func (a *App) ToggleMiniMode(mini bool) bool {
 						break
 					}
 				}
-				w := target.Size.Width
-				h := target.Size.Height
-				if w <= 0 {
-					w = target.Width
+				physW := target.PhysicalSize.Width
+				physH := target.PhysicalSize.Height
+				logW := target.Size.Width
+				if physW <= 0 {
+					physW = target.Width
 				}
-				if h <= 0 {
-					h = target.Height
+				if physH <= 0 {
+					physH = target.Height
 				}
-				if w > 400 && h > 500 {
-					x := w - 352 - 16
-					y := (h - 600) / 2
-					if y < 24 {
-						y = 24
-					}
+				if logW <= 0 {
+					logW = physW
+				}
+				dpi := 96
+				if logW > 0 && physW > logW {
+					dpi = int(math.Round(float64(physW) / float64(logW) * 96.0))
+				}
+				winW := int(math.Round(352 * float64(dpi) / 96.0))
+				winH := int(math.Round(600 * float64(dpi) / 96.0))
+				if physW > winW && physH > winH {
+					x, y := computeMiniWindowOffset(physW, physH, winW, winH, dpi)
 					runtime.WindowSetPosition(ctx, x, y)
 				}
 			}
@@ -300,6 +478,34 @@ func (a *App) ToggleMiniMode(mini bool) bool {
 		a.emitDesktop(DesktopEvent{Type: "mini_mode", MiniMode: &mini})
 	}
 	return mini
+}
+
+func computeMiniWindowOffset(workW, workH, winW, winH, dpi int) (int, int) {
+	if dpi <= 0 {
+		dpi = 96
+	}
+	scale := float64(dpi) / 96.0
+	if winW <= 0 {
+		winW = int(math.Round(352 * scale))
+	}
+	if winH <= 0 {
+		winH = int(math.Round(600 * scale))
+	}
+	margin := int(math.Round(16 * scale))
+	minY := int(math.Round(24 * scale))
+
+	x := workW - winW - margin
+	if x < 0 {
+		x = 0
+	}
+	y := (workH - winH) / 2
+	if y < minY {
+		y = minY
+	}
+	if workH > winH && y+winH > workH {
+		y = workH - winH
+	}
+	return x, y
 }
 
 // MediaHandler serves /media/<id>, /fonts/*, and /app-icon.png directly inside Wails without any network request.
@@ -329,7 +535,19 @@ func (a *App) MediaHandler() http.Handler {
 					}
 				}
 			}
-			qr, err := qrcode.New(phoneURL, qrcode.Medium)
+			qrPayload := phoneURL
+			if !isLoopbackURL(phoneURL) {
+				a.mu.RLock()
+				secret := a.cfg.AuthSecret
+				a.mu.RUnlock()
+				if u, err := url.Parse(phoneURL); err == nil {
+					q := u.Query()
+					q.Set("k", config.DeriveQRToken(secret))
+					u.RawQuery = q.Encode()
+					qrPayload = u.String()
+				}
+			}
+			qr, err := qrcode.New(qrPayload, qrcode.Medium)
 			if err != nil {
 				http.Error(w, "qr error", http.StatusInternalServerError)
 				return
@@ -388,19 +606,67 @@ func (a *App) GetState() StateSnapshot {
 	srvErr := a.serverError
 	mini := a.miniMode
 	a.mu.RUnlock()
+	items, itemsVer := a.storeMgr.ItemsWithVersion()
 	return StateSnapshot{
-		Version:  config.AppVersion,
-		USB:      a.hdcMgr.Status(),
-		Items:    a.storeMgr.Items(),
-		Uploads:  a.storeMgr.Uploads(),
-		Config:   cfg,
-		MiniMode: mini,
+		Version:      config.AppVersion,
+		USB:          a.hdcMgr.Status(),
+		Items:        items,
+		ItemsVersion: itemsVer,
+		Uploads:      a.storeMgr.Uploads(),
+		Config:       cfg,
+		PairCode:     config.DerivePairCode(cfg.AuthSecret),
+		MiniMode:     mini,
 		Integrations: SystemIntegrations{
 			SendTo:    IsSendToInstalled(),
 			AutoStart: IsAutoStartEnabled(),
 		},
 		ServerError: srvErr,
 	}
+}
+
+// GetPairCode returns the current 6-digit pairing code for manual USB-Net access.
+func (a *App) GetPairCode() string {
+	a.mu.RLock()
+	secret := a.cfg.AuthSecret
+	a.mu.RUnlock()
+	return config.DerivePairCode(secret)
+}
+
+// ResetAuthSecret rotates the USB-Net access key, persists it, disconnects paired USB-Net sessions, and returns the new 6-digit code.
+func (a *App) ResetAuthSecret() (string, error) {
+	a.cfgSaveMu.Lock()
+	defer a.cfgSaveMu.Unlock()
+
+	a.mu.RLock()
+	next := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.RUnlock()
+
+	next.AuthSecret = config.GenerateAuthSecret()
+	next = next.Normalize()
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, next); err != nil {
+			return "", err
+		}
+	}
+
+	a.mu.Lock()
+	a.cfg = next
+	a.mu.Unlock()
+
+	if a.srv != nil {
+		a.srv.RotateAuthSecret(next.AuthSecret)
+	}
+	return config.DerivePairCode(next.AuthSecret), nil
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 // PickFiles opens a native multi-file chooser dialog and adds selected files to the relay.
@@ -481,21 +747,31 @@ func (a *App) PasteClipboardNow() (string, error) {
 	return a.applyClipboardPayload(payload)
 }
 
-// CopyText copies text to the Windows clipboard without triggering a clipboard echo back to the phone.
-func (a *App) CopyText(text string) error {
-	if a.clipWatcher != nil {
-		if err := a.clipWatcher.WriteText(text); err == nil {
-			return nil
-		}
-		a.clipWatcher.MarkSelfText(text)
+// PasteClipboardFilesIfAny relays CF_HDROP files copied in Explorer if any are present, returning "" when clipboard holds no files.
+func (a *App) PasteClipboardFilesIfAny() (string, error) {
+	if a.clipWatcher == nil {
+		return "", nil
 	}
-	a.mu.RLock()
-	ctx := a.ctx
-	a.mu.RUnlock()
-	if ctx == nil {
+	paths, err := a.clipWatcher.ReadFilesOnly()
+	if err != nil {
+		return "", err
+	}
+	if len(paths) == 0 {
+		return "", nil
+	}
+	added, addErr := a.AddPaths(paths)
+	if addErr != nil || len(added) == 0 {
+		return "", errors.New("添加剪贴板文件失败")
+	}
+	return fmt.Sprintf("已从剪贴板添加 %d 个文件", len(added)), nil
+}
+
+// CopyText copies text to the Windows clipboard via the native watcher without falling back to Wails' buggy UTF-16 call.
+func (a *App) CopyText(text string) error {
+	if a.clipWatcher == nil {
 		return errors.New("剪贴板暂不可用")
 	}
-	return runtime.ClipboardSetText(ctx, text)
+	return a.clipWatcher.WriteText(text)
 }
 
 // CopyItem copies any relay item (text, image, file, or folder) directly onto the Windows clipboard so
@@ -616,68 +892,107 @@ func (a *App) ChooseReceiveDir() (string, error) {
 	if err != nil || dir == "" {
 		return "", err
 	}
+
+	a.cfgSaveMu.Lock()
+	defer a.cfgSaveMu.Unlock()
+
+	if err := config.EnsureReceiveDir(dir); err != nil {
+		return "", err
+	}
+	a.mu.RLock()
+	next := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.RUnlock()
+	next.ReceiveDir = dir
+	next = next.Normalize()
+
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, next); err != nil {
+			return "", err
+		}
+	}
 	if err := a.storeMgr.SetReceiveDir(dir); err != nil {
 		return "", err
 	}
 
 	a.mu.Lock()
-	a.cfg.ReceiveDir = dir
+	a.cfg = next
 	if strings.HasPrefix(a.serverError, "原接收目录") {
 		a.serverError = ""
 	}
-	cfgCopy := a.cfg
-	cfgPath := a.cfgPath
 	a.mu.Unlock()
-
-	if cfgPath != "" {
-		_ = config.Save(cfgPath, cfgCopy)
-	}
 	return dir, nil
 }
 
 // ResetReceiveDir restores the default receive folder (C:\Users\<user>\Downloads\Kuaichuan).
 func (a *App) ResetReceiveDir() (string, error) {
+	a.cfgSaveMu.Lock()
+	defer a.cfgSaveMu.Unlock()
+
 	dir := config.Default().ReceiveDir
+	if err := config.EnsureReceiveDir(dir); err != nil {
+		return "", err
+	}
+
+	a.mu.RLock()
+	next := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.RUnlock()
+	next.ReceiveDir = dir
+	next = next.Normalize()
+
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, next); err != nil {
+			return "", err
+		}
+	}
 	if err := a.storeMgr.SetReceiveDir(dir); err != nil {
 		return "", err
 	}
+
 	a.mu.Lock()
-	a.cfg.ReceiveDir = dir
+	a.cfg = next
 	if strings.HasPrefix(a.serverError, "原接收目录") {
 		a.serverError = ""
 	}
-	cfgCopy := a.cfg
-	cfgPath := a.cfgPath
 	a.mu.Unlock()
-
-	if cfgPath != "" {
-		_ = config.Save(cfgPath, cfgCopy)
-	}
 	return dir, nil
 }
 
 // ResetAllSettings restores all preferences, port (auto), receive directory (default C-drive Downloads),
 // and custom tool paths back to clean factory defaults and applies them immediately without restart.
 func (a *App) ResetAllSettings() (config.Config, error) {
+	a.cfgSaveMu.Lock()
+	defer a.cfgSaveMu.Unlock()
+
+	a.mu.RLock()
+	prev := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.RUnlock()
+
 	def := config.Default().Normalize()
+	if err := config.EnsureReceiveDir(def.ReceiveDir); err != nil {
+		return prev, err
+	}
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, def); err != nil {
+			return prev, err
+		}
+	}
 	if err := a.storeMgr.SetReceiveDir(def.ReceiveDir); err != nil {
-		return def, err
+		return prev, err
 	}
 
 	a.mu.Lock()
 	a.cfg = def
-	cfgPath := a.cfgPath
 	a.mu.Unlock()
 
-	if cfgPath != "" {
-		if err := config.Save(cfgPath, def); err != nil {
-			return def, err
-		}
-	}
 	if a.clipWatcher != nil {
 		a.clipWatcher.SetEnabled(def.AutoSyncPCClipboard)
 	}
+	a.hdcMgr.SetAllowWirelessDebug(def.AllowWirelessDebug)
 	if a.srv != nil {
+		a.srv.RotateAuthSecret(def.AuthSecret)
 		actualPort, shifted, err := a.srv.Restart(def.Port)
 		if err != nil {
 			a.mu.Lock()
@@ -697,21 +1012,33 @@ func (a *App) ResetAllSettings() (config.Config, error) {
 
 // UpdateConfig persists port (0 = auto) and custom hdc.exe / adb.exe paths, applying changes immediately.
 func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, error) {
-	a.mu.Lock()
-	next := a.cfg
+	a.cfgSaveMu.Lock()
+	defer a.cfgSaveMu.Unlock()
+
+	a.mu.RLock()
+	prev := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.RUnlock()
+
+	if port != config.AutoPort && config.IsReservedPort(port) {
+		return prev, fmt.Errorf("端口 %d 为 ADB / HDC 系统保留端口，请换用其他端口", port)
+	}
+
+	next := prev
 	next.Port = port
 	next.HDCPath = hdcPath
 	next.ADBPath = adbPath
 	next = next.Normalize()
-	a.cfg = next
-	cfgPath := a.cfgPath
-	a.mu.Unlock()
 
 	if cfgPath != "" {
 		if err := config.Save(cfgPath, next); err != nil {
-			return next, err
+			return prev, err
 		}
 	}
+
+	a.mu.Lock()
+	a.cfg = next
+	a.mu.Unlock()
 
 	if a.srv != nil {
 		actualPort, shifted, err := a.srv.Restart(next.Port)
@@ -735,26 +1062,40 @@ func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, er
 	return next, nil
 }
 
-// UpdatePreferences persists frictionless automation preferences and updates the live clipboard watcher.
-func (a *App) UpdatePreferences(autoCopyFromPhone, autoSyncPCClipboard, minimizeToTray, notifyOnReceive bool) (config.Config, error) {
-	a.mu.Lock()
-	next := a.cfg
+// UpdatePreferences persists frictionless automation preferences before mutating the live clipboard watcher.
+func (a *App) UpdatePreferences(autoCopyFromPhone, autoSyncPCClipboard, minimizeToTray, notifyOnReceive, allowWirelessDebug bool) (config.Config, error) {
+	a.cfgSaveMu.Lock()
+	defer a.cfgSaveMu.Unlock()
+
+	a.mu.RLock()
+	prev := a.cfg
+	cfgPath := a.cfgPath
+	a.mu.RUnlock()
+
+	next := prev
 	next.AutoCopyFromPhone = autoCopyFromPhone
 	next.AutoSyncPCClipboard = autoSyncPCClipboard
 	next.MinimizeToTray = minimizeToTray
 	next.NotifyOnReceive = notifyOnReceive
+	next.AllowWirelessDebug = allowWirelessDebug
 	next = next.Normalize()
+
+	// Persist first so a failed disk save can never leave the clipboard watcher silently enabled while the UI reverts to OFF.
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, next); err != nil {
+			return prev, err
+		}
+	}
+
+	a.mu.Lock()
 	a.cfg = next
-	cfgPath := a.cfgPath
 	a.mu.Unlock()
 
 	if a.clipWatcher != nil {
 		a.clipWatcher.SetEnabled(next.AutoSyncPCClipboard)
 	}
-	if cfgPath != "" {
-		if err := config.Save(cfgPath, next); err != nil {
-			return next, err
-		}
+	if a.hdcMgr != nil {
+		a.hdcMgr.SetAllowWirelessDebug(next.AllowWirelessDebug)
 	}
 	return next, nil
 }
@@ -807,10 +1148,7 @@ func (a *App) applyClipboardPayload(p clipboard.Payload) (string, error) {
 }
 
 func (a *App) handleUSBChange(st hdc.Status) {
-	if a.srv != nil {
-		a.srv.SyncUSBNetIPs(st.USBNetIPs)
-	}
-	if a.tray != nil {
+	if tray := a.getTray(); tray != nil {
 		tip := "USB 快传 · 等待手机 USB 连接"
 		switch st.State {
 		case hdc.StateConnected:
@@ -833,11 +1171,11 @@ func (a *App) handleUSBChange(st hdc.Status) {
 		case hdc.StateConnecting:
 			tip = "USB 快传 · 正在建立 USB 通道"
 		}
-		a.tray.SetTooltip(tip)
+		tray.SetTooltip(tip)
 	}
 	a.emitDesktop(DesktopEvent{Type: "usb_status", USB: &st})
 	if a.srv != nil {
-		a.srv.BroadcastEvent("usb_status", st)
+		a.srv.BroadcastEvent("usb_status", server.PublicUSBStatus(st))
 	}
 }
 
@@ -862,27 +1200,28 @@ func engineDisplayLabel(engine string) string {
 
 func (a *App) handleStoreEvent(evt store.Event) {
 	a.emitDesktop(DesktopEvent{
-		Type:   evt.Type,
-		Item:   evt.Item,
-		ItemID: evt.ItemID,
-		Upload: evt.Upload,
+		Type:    evt.Type,
+		Version: evt.Version,
+		Item:    evt.Item,
+		ItemID:  evt.ItemID,
+		Upload:  evt.Upload,
 	})
 	if a.srv != nil {
 		switch evt.Type {
 		case "item_added":
 			if evt.Item != nil {
 				pub := evt.Item.PublicCopy()
-				a.srv.BroadcastEvent("item_added", pub)
+				a.srv.BroadcastVersionedEvent("item_added", pub, evt.Version)
 			}
 		case "item_updated":
 			if evt.Item != nil {
 				pub := evt.Item.PublicCopy()
-				a.srv.BroadcastEvent("item_updated", pub)
+				a.srv.BroadcastVersionedEvent("item_updated", pub, evt.Version)
 			}
 		case "item_deleted":
-			a.srv.BroadcastEvent("item_deleted", map[string]string{"itemId": evt.ItemID})
+			a.srv.BroadcastVersionedEvent("item_deleted", map[string]string{"itemId": evt.ItemID}, evt.Version)
 		case "items_cleared":
-			a.srv.BroadcastEvent("items_cleared", map[string]bool{"ok": true})
+			a.srv.BroadcastVersionedEvent("items_cleared", map[string]bool{"ok": true}, evt.Version)
 		case "upload_progress":
 			if evt.Upload != nil {
 				a.srv.BroadcastEvent("upload_progress", evt.Upload)
@@ -893,20 +1232,16 @@ func (a *App) handleStoreEvent(evt store.Event) {
 	if evt.Type == "item_added" && evt.Item != nil && evt.Item.Direction == store.DirPhoneToPC {
 		a.mu.RLock()
 		cfg := a.cfg
-		ctx := a.ctx
 		a.mu.RUnlock()
 
 		if evt.Item.Kind == store.KindText && cfg.AutoCopyFromPhone {
-			if a.clipWatcher != nil {
-				if err := a.clipWatcher.WriteText(evt.Item.Text); err != nil && ctx != nil {
-					a.clipWatcher.MarkSelfText(evt.Item.Text)
-					_ = runtime.ClipboardSetText(ctx, evt.Item.Text)
-				}
-			} else if ctx != nil {
-				_ = runtime.ClipboardSetText(ctx, evt.Item.Text)
-			}
+			copyErr := a.CopyText(evt.Item.Text)
 			if cfg.NotifyOnReceive {
-				a.notify("收到手机文字（已写入剪贴板）", evt.Item.Name)
+				if copyErr == nil {
+					a.notify("收到手机文字（已写入剪贴板）", evt.Item.Name)
+				} else {
+					a.notify("收到手机文字（请在窗口内点复制）", evt.Item.Name)
+				}
 			}
 		} else if cfg.NotifyOnReceive {
 			a.notify("收到来自手机的文件", evt.Item.Name)
@@ -916,8 +1251,8 @@ func (a *App) handleStoreEvent(evt store.Event) {
 
 func (a *App) notify(title, body string) {
 	SendToast(title, body, func() {
-		if a.tray != nil {
-			a.tray.ShowBalloon(title, body)
+		if tray := a.getTray(); tray != nil {
+			tray.ShowBalloon(title, body)
 		}
 	})
 }

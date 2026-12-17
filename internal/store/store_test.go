@@ -5,9 +5,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
+	"math"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -367,5 +371,448 @@ func TestUploadEdgeCasesImageExtAndSubPathSafety(t *testing.T) {
 	}
 	if !isSubPath(recvDir, filepath.Join(recvDir, "clips", "a.png")) {
 		t.Fatalf("expected nested clip file to be a sub-path")
+	}
+}
+
+func TestST01ResumeTruncatedPartRejectsOutOfBoundsAndNoZeroFill(t *testing.T) {
+	recvDir := t.TempDir()
+	var (
+		evtMu  sync.Mutex
+		events []Event
+	)
+	st, err := NewStore(recvDir, func(evt Event) {
+		evtMu.Lock()
+		events = append(events, evt)
+		evtMu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	chunkSize := 1024
+	payload := bytes.Repeat([]byte("ABCD"), 512) // 2048 bytes = 2 chunks
+	req := InitUploadRequest{
+		ClientID:  "phone-st01",
+		Filename:  "integrity.bin",
+		Size:      int64(len(payload)),
+		ChunkSize: chunkSize,
+	}
+	init1, err := st.InitUpload(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteChunk(init1.UploadID, 0, payload[:chunkSize]); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Truncate .part to half of chunk 0 while .json still records chunk 0 done.
+	partPath := filepath.Join(recvDir, ".kuaichuan_tmp", init1.UploadID+".part")
+	if err := os.Truncate(partPath, 512); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := NewStore(recvDir, func(evt Event) {
+		evtMu.Lock()
+		events = append(events, evt)
+		evtMu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st2.Close()
+
+	init2, err := st2.InitUpload(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(init2.UploadedChunks) != 0 {
+		t.Fatalf("expected truncated chunk 0 to be rejected on resume, got %v", init2.UploadedChunks)
+	}
+
+	// Write both chunks properly, then externally truncate .part before CompleteUpload.
+	if _, err := st2.WriteChunk(init2.UploadID, 0, payload[:chunkSize]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st2.WriteChunk(init2.UploadID, 1, payload[chunkSize:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(partPath, 1500); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st2.CompleteUpload(init2.UploadID); err == nil {
+		t.Fatalf("expected CompleteUpload to fail instead of zero-filling short .part file")
+	}
+
+	// Verify ST-07: failure emitted upload_progress with status=error so desktop clears the card.
+	evtMu.Lock()
+	sawError := false
+	for _, ev := range events {
+		if ev.Type == "upload_progress" && ev.Upload != nil && ev.Upload.UploadID == init2.UploadID && ev.Upload.Status == UploadStatusError {
+			sawError = true
+			break
+		}
+	}
+	evtMu.Unlock()
+	if !sawError {
+		t.Fatalf("expected upload_progress error event on CompleteUpload failure")
+	}
+}
+
+func TestST03AndST04ConcurrentInitWriteCancelComplete(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	payload := bytes.Repeat([]byte("CONC"), 512) // 2048 bytes
+	req := InitUploadRequest{
+		ClientID:  "phone-conc",
+		Filename:  "race.bin",
+		Size:      int64(len(payload)),
+		ChunkSize: 1024,
+	}
+
+	// 12 concurrent InitUpload calls for the same file must serialize cleanly without temp-file races.
+	const n = 12
+	var wg sync.WaitGroup
+	ids := make([]string, n)
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := st.InitUpload(req)
+			ids[idx] = resp.UploadID
+			errs[idx] = err
+		}(i)
+	}
+	wg.Wait()
+	for i := 0; i < n; i++ {
+		if errs[i] != nil {
+			t.Fatalf("concurrent InitUpload[%d] failed: %v", i, errs[i])
+		}
+		if ids[i] == "" || ids[i] != ids[0] {
+			t.Fatalf("mismatched uploadID[%d]: %q vs %q", i, ids[i], ids[0])
+		}
+	}
+
+	// Write both chunks and race CompleteUpload against CancelUpload.
+	if _, err := st.WriteChunk(ids[0], 0, payload[:1024]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteChunk(ids[0], 1, payload[1024:]); err != nil {
+		t.Fatal(err)
+	}
+
+	var compItem Item
+	var compErr, cancelErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		compItem, compErr = st.CompleteUpload(ids[0])
+	}()
+	go func() {
+		defer wg.Done()
+		cancelErr = st.CancelUpload(ids[0])
+	}()
+	wg.Wait()
+
+	// Exactly one outcome must win cleanly: if complete succeeded, output file must exist intact.
+	if compErr == nil {
+		got, err := os.ReadFile(compItem.LocalPath)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("completed upload file missing or corrupted after concurrent cancel: err=%v", err)
+		}
+		if !compItem.ManagedFile {
+			t.Fatalf("expected completed upload item to be marked ManagedFile=true")
+		}
+	} else if cancelErr != nil {
+		t.Fatalf("both CompleteUpload (%v) and CancelUpload (%v) failed unexpectedly", compErr, cancelErr)
+	}
+}
+
+func TestST10DeleteItemProtectsUnmanagedFilesInsideReceiveDir(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Unmanaged PC source file placed directly inside receiveDir must NEVER be deleted by DeleteItem(_, true).
+	pcOriginal := filepath.Join(recvDir, "user_source.txt")
+	if err := os.WriteFile(pcOriginal, []byte("precious original"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unmanagedItem, err := st.AddLocalPath(pcOriginal, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unmanagedItem.ManagedFile {
+		t.Fatalf("AddLocalPath must not mark source file as ManagedFile")
+	}
+	if !st.DeleteItem(unmanagedItem.ID, true) {
+		t.Fatalf("DeleteItem should remove history entry")
+	}
+	if _, err := os.Stat(pcOriginal); err != nil {
+		t.Fatalf("PC original inside receiveDir must NEVER be deleted: %v", err)
+	}
+
+	// Managed file created by Kuaichuan itself CAN be deleted when deleteFromDisk=true.
+	imgItem, err := st.AddImageBytes("shot.png", "image/png", []byte{0x89, 0x50, 0x4E, 0x47}, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !imgItem.ManagedFile {
+		t.Fatalf("AddImageBytes should mark ManagedFile=true")
+	}
+	if !st.DeleteItem(imgItem.ID, true) {
+		t.Fatalf("DeleteItem should remove managed image entry")
+	}
+	if _, err := os.Stat(imgItem.LocalPath); !os.IsNotExist(err) {
+		t.Fatalf("expected managed image file removed from disk, err=%v", err)
+	}
+}
+
+func TestNET01ZipStreamAbortsWithoutCentralDirectoryOnError(t *testing.T) {
+	dir := t.TempDir()
+	okFile := filepath.Join(dir, "good.txt")
+	missingFile := filepath.Join(dir, "missing.txt")
+	if err := os.WriteFile(okFile, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	err := StreamBatchZip(&buf, []Item{
+		{ID: "1", Kind: KindFile, Name: "good.txt", LocalPath: okFile},
+		{ID: "2", Kind: KindFile, Name: "missing.txt", LocalPath: missingFile},
+	})
+	if err == nil {
+		t.Fatalf("expected StreamBatchZip to return error when an item is missing")
+	}
+	// Crucial NET-01 guarantee: partial output must NOT contain a valid central directory.
+	if _, zErr := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); zErr == nil {
+		t.Fatalf("broken StreamBatchZip output must NOT parse as a valid ZIP archive")
+	}
+}
+
+func TestNET02RootDirectorySymlinkOrJunctionPackagesRealFiles(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real_folder")
+	if err := os.MkdirAll(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "inside.txt"), []byte("linked-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "linked_folder")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		if runtime.GOOS == "windows" {
+			// Directory junction works without elevated symlink privilege on Windows.
+			if out, jErr := exec.Command("cmd", "/c", "mklink", "/J", linkDir, realDir).CombinedOutput(); jErr != nil {
+				t.Skipf("unable to create symlink or junction: %v (%s)", jErr, string(out))
+			}
+		} else {
+			t.Skipf("unable to create symlink: %v", err)
+		}
+	}
+
+	st, err := NewStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	it, err := st.AddLocalPath(linkDir, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.Kind != KindFolder || it.FileCount != 1 || it.Size != int64(len("linked-data")) {
+		t.Fatalf("expected root symlink/junction folder measured with 1 file, got %+v", it)
+	}
+
+	var buf bytes.Buffer
+	if err := StreamFolderZip(&buf, it.LocalPath); err != nil {
+		t.Fatalf("StreamFolderZip on root symlink/junction failed: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil || len(zr.File) != 1 || zr.File[0].Name != "inside.txt" {
+		t.Fatalf("expected inside.txt inside zipped symlink/junction folder, err=%v files=%+v", err, zr)
+	}
+}
+
+func TestST02ST05ST06AndST12StorageReliability(t *testing.T) {
+	// ST-12: Windows reserved filenames with compound extensions, trailing space before dot, superscripts, and CONIN$.
+	reservedCases := map[string]string{
+		"NUL.tar.gz": "_NUL.tar.gz",
+		"CON .txt":   "_CON .txt",
+		"COM¹.txt":   "_COM¹.txt",
+		"CONIN$":     "_CONIN$",
+	}
+	for in, want := range reservedCases {
+		if got := SanitizeFilename(in); got != want {
+			t.Fatalf("SanitizeFilename(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	recvDir := t.TempDir()
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// ST-05: overflow-safe chunk count rejection (MaxInt64 / 1KB exceeds maxTotalChunks without int64 overflow panic).
+	if _, err := st.InitUpload(InitUploadRequest{
+		ClientID:  "c1",
+		Filename:  "huge.bin",
+		Size:      math.MaxInt64,
+		ChunkSize: 1024,
+	}); err == nil {
+		t.Fatalf("expected oversized chunk count rejected cleanly")
+	}
+
+	// ST-02: distinct fingerprint creates distinct uploadID even with same metadata; already-done WriteChunk is idempotent.
+	p1 := bytes.Repeat([]byte("A"), 2048)
+	p2 := bytes.Repeat([]byte("B"), 2048)
+	u1, err := st.InitUpload(InitUploadRequest{ClientID: "c1", AttemptID: "att-1", Fingerprint: "fp-a", Filename: "dup.bin", Size: 2048, ChunkSize: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2, err := st.InitUpload(InitUploadRequest{ClientID: "c1", AttemptID: "att-2", Fingerprint: "fp-b", Filename: "dup.bin", Size: 2048, ChunkSize: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u1.UploadID == u2.UploadID {
+		t.Fatalf("different fingerprints must yield distinct uploadIDs")
+	}
+
+	if _, err := st.WriteChunk(u1.UploadID, 0, p1[:1024]); err != nil {
+		t.Fatal(err)
+	}
+	// Conflicting replay of already-acked chunk 0 must NOT overwrite bytes on disk.
+	if _, err := st.WriteChunk(u1.UploadID, 0, bytes.Repeat([]byte("Z"), 1024)); err != nil {
+		t.Fatalf("idempotent replay of completed chunk should succeed without error: %v", err)
+	}
+	if _, err := st.WriteChunk(u1.UploadID, 1, p1[1024:]); err != nil {
+		t.Fatal(err)
+	}
+	it1, err := st.CompleteUpload(u1.UploadID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got1, _ := os.ReadFile(it1.LocalPath)
+	if !bytes.Equal(got1, p1) {
+		t.Fatalf("completed chunk 0 must preserve original bytes on duplicate WriteChunk")
+	}
+
+	// ST-06: retrying InitUpload with the same AttemptID after CompleteUpload returns existing receipt instead of duplicating.
+	reinit, err := st.InitUpload(InitUploadRequest{ClientID: "c1", AttemptID: "att-1", Fingerprint: "fp-a", Filename: "dup.bin", Size: 2048, ChunkSize: 1024})
+	if err != nil || reinit.CompletedItem == nil || reinit.CompletedItem.ID != it1.ID {
+		t.Fatalf("expected CompletedItem receipt on same AttemptID retry, got %+v err=%v", reinit, err)
+	}
+	// Second u2 upload still completes normally as "(1)" without clobbering it1 (ST-11).
+	if _, err := st.WriteChunk(u2.UploadID, 0, p2[:1024]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteChunk(u2.UploadID, 1, p2[1024:]); err != nil {
+		t.Fatal(err)
+	}
+	it2, err := st.CompleteUpload(u2.UploadID)
+	if err != nil || it2.LocalPath == it1.LocalPath {
+		t.Fatalf("expected second distinct file saved safely alongside first, got it2=%+v err=%v", it2, err)
+	}
+}
+
+func TestST07IdleReaperST09MigrationAndWEB03Eviction(t *testing.T) {
+	base := t.TempDir()
+	recvA := filepath.Join(base, "recvA")
+	recvB := filepath.Join(base, "recvB")
+	indexPath := filepath.Join(base, "appdata", "items.json")
+
+	// Seed legacy index in recvA with a text item before Store boot to test ST-09 one-time migration.
+	stLegacy, err := NewStore(recvA, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stLegacy.AddText("legacy note", DirPCToPhone); err != nil {
+		t.Fatal(err)
+	}
+	stLegacy.Close()
+
+	var (
+		evtMu  sync.Mutex
+		events []Event
+	)
+	st, err := NewStoreWithIndex(recvA, indexPath, func(evt Event) {
+		evtMu.Lock()
+		events = append(events, evt)
+		evtMu.Unlock()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if items := st.Items(); len(items) != 1 || items[0].Text != "legacy note" {
+		t.Fatalf("expected migrated legacy item in indexPath store, got %+v", items)
+	}
+	if _, err := os.Stat(indexPath); err != nil {
+		t.Fatalf("expected index.json created at %s: %v", indexPath, err)
+	}
+
+	// Switching receive dir must preserve items cleanly in appdata index without polluting recvB.
+	if err := st.SetReceiveDir(recvB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(recvB, ".kuaichuan_items.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no .kuaichuan_items.json written inside recvB when dedicated indexPath is used")
+	}
+
+	// ST-07 idle reaper: idle session closes .part handle, clears active map, emits paused event, and stays resumable.
+	st.mu.Lock()
+	st.idleTTL = 10 * time.Millisecond
+	st.mu.Unlock()
+	req := InitUploadRequest{ClientID: "idle-c", Filename: "idle.bin", Size: 2048, ChunkSize: 1024}
+	initIdle, err := st.InitUpload(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteChunk(initIdle.UploadID, 0, bytes.Repeat([]byte("I"), 1024)); err != nil {
+		t.Fatal(err)
+	}
+	st.reapIdleUploads(time.Now().Add(time.Second))
+	if ups := st.Uploads(); len(ups) != 0 {
+		t.Fatalf("expected reaped idle upload removed from active uploads, got %+v", ups)
+	}
+	resumed, err := st.InitUpload(req)
+	if err != nil || len(resumed.UploadedChunks) != 1 || resumed.UploadedChunks[0] != 0 {
+		t.Fatalf("expected reaped session still resumable from disk, got %+v err=%v", resumed, err)
+	}
+
+	// WEB-02 & WEB-03: adding past maxItemsKept emits item_deleted for evicted entries and bumps monotonic version.
+	_, v0 := st.ItemsWithVersion()
+	for i := 0; i < maxItemsKept+2; i++ {
+		if _, err := st.AddText(fmt.Sprintf("msg-%d", i), DirPCToPhone); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, v1 := st.ItemsWithVersion()
+	if v1 <= v0 {
+		t.Fatalf("expected itemsVersion monotonic increase (%d -> %d)", v0, v1)
+	}
+	evtMu.Lock()
+	deletedCount := 0
+	for _, ev := range events {
+		if ev.Type == "item_deleted" && ev.Version > 0 {
+			deletedCount++
+		}
+	}
+	evtMu.Unlock()
+	if deletedCount < 3 {
+		t.Fatalf("expected >=3 eviction item_deleted events, got %d", deletedCount)
 	}
 }

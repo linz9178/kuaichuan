@@ -31,7 +31,7 @@
 
 > **隐私与安全边界**：
 > - 纯本地运行，**零云端、零账号、零遥测**，绝不修改或干扰你的系统代理与网络配置。
-> - 默认仅绑定 `127.0.0.1` 回环地址；当且仅当检测到 iPhone 或手机 USB 网卡时，才**定向绑定该 USB 网卡私有 IP**，绝不监听 `0.0.0.0`，不会向公共 Wi-Fi 暴露任何文件。
+> - 默认仅绑定 `127.0.0.1` 回环地址；当且仅当通过硬件标识严格校验确认是 iPhone 或手机 USB 网卡时（自动拦截千兆网卡/拓展坞），才**定向绑定该 USB 网卡私有 IP**，并附带二维码一次性令牌与 6 位配对码保护，绝不监听 `0.0.0.0`，不会向公共 Wi-Fi 暴露任何文件。
 
 ---
 
@@ -56,8 +56,8 @@
 
 ### 1. 下载成品
 前往本仓库 **[Releases 页面](https://github.com/linz9178/kuaichuan/releases)** 下载最新版本：
-- **`kuaichuan-v1.4.3-windows-amd64-bundle.zip`（推荐）**：包含 `kuaichuan.exe` + Google 官方签名 `adb.exe` 与 WinUSB 运行库，解压即用，Android / HarmonyOS / iPhone 全开箱支持。
-- **`kuaichuan-v1.4.3-windows-amd64.exe`**：单文件绿色版，适合 iPhone / USB 网卡直连或已装有 `adb` / `hdc` 的用户。
+- **`kuaichuan-v1.4.4-windows-amd64-bundle.zip`（推荐）**：包含 `kuaichuan.exe` + Google 官方签名 `adb.exe` 与 WinUSB 运行库，解压即用，Android / HarmonyOS / iPhone 全开箱支持。
+- **`kuaichuan-v1.4.4-windows-amd64.exe`**：单文件绿色版，适合 iPhone / USB 网卡直连或已装有 `adb` / `hdc` 的用户。
 - 默认接收目录为系统 C 盘 `C:\Users\<用户名>\Downloads\Kuaichuan`，可在右上/侧边栏「偏好设置」中随时改到其他盘符（若自定义移动硬盘暂未接入，会自动安全回退至默认目录不闪退）。
 
 ### 2. 连接你的手机（按系统三选一）

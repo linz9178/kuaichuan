@@ -111,6 +111,18 @@
     </div>
   </div>
 
+  <div class="pair-modal" id="pairModal" hidden>
+    <div class="pair-card liquid-glass-strong">
+      <h3 class="pair-title">需要配对验证</h3>
+      <p class="pair-desc">当前通过 USB 网卡直连，请输入电脑端「扫码连接」窗口显示的 6 位配对码，或直接用手机相机重新扫描电脑二维码。</p>
+      <div class="pair-input-row">
+        <input id="pairCodeInput" class="pair-input mono" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="输入 6 位配对码" />
+        <button id="pairSubmitBtn" class="btn-primary-sm pair-submit" type="button">验证</button>
+      </div>
+      <div class="pair-error" id="pairError" hidden></div>
+    </div>
+  </div>
+
   <div class="toast liquid-glass-strong" id="toast" hidden></div>
 
   <script src="/app.js"></script>

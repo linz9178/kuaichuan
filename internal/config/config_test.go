@@ -68,3 +68,33 @@ func TestLoadSaveAndEnsureReceiveDir(t *testing.T) {
 		}
 	}
 }
+
+func TestUSB04AndUSB08AllowWirelessAndReservedPorts(t *testing.T) {
+	def := Default()
+	if def.AllowWirelessDebug {
+		t.Fatalf("expected AllowWirelessDebug default false")
+	}
+	for _, reserved := range []int{5037, 8710} {
+		if !IsReservedPort(reserved) {
+			t.Fatalf("expected IsReservedPort(%d) true", reserved)
+		}
+		c := Default()
+		c.Port = reserved
+		if norm := c.Normalize(); norm.Port != AutoPort {
+			t.Fatalf("expected reserved port %d normalized to AutoPort, got %d", reserved, norm.Port)
+		}
+	}
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "cfg.json")
+	custom := Default()
+	custom.ReceiveDir = filepath.Join(tmp, "recv")
+	custom.AllowWirelessDebug = true
+	if err := Save(cfgPath, custom); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+	loaded, err := Load(cfgPath)
+	if err != nil || !loaded.AllowWirelessDebug {
+		t.Fatalf("expected AllowWirelessDebug=true to persist, got %+v err=%v", loaded, err)
+	}
+}

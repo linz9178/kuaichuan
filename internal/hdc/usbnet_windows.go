@@ -10,6 +10,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const (
@@ -28,23 +29,19 @@ var (
 	procCMGetDeviceIDListW        = cfgmgr32DLL.NewProc("CM_Get_Device_ID_ListW")
 	procCMLocateDevNodeW          = cfgmgr32DLL.NewProc("CM_Locate_DevNodeW")
 	procCMGetDevNodeRegistryPropW = cfgmgr32DLL.NewProc("CM_Get_DevNode_Registry_PropertyW")
+	procCMGetParent               = cfgmgr32DLL.NewProc("CM_Get_Parent")
+	procCMGetDeviceIDW            = cfgmgr32DLL.NewProc("CM_Get_Device_IDW")
 )
 
 // DetectUSBNetState inspects local Windows adapters and present USB devices in read-only mode
 // without spawning subprocesses or modifying any network/proxy settings.
 func DetectUSBNetState() USBProbeResult {
-	res := USBProbeResult{
-		Adapters: detectUSBNetAdaptersWindows(),
-	}
+	var res USBProbeResult
 	ids := listPresentUSBDeviceIDsWindows()
 	res.AppleUSB = ParseAppleUSBDevicePresent(ids)
-	for _, ad := range res.Adapters {
-		if ad.Kind == "ios_usb" {
-			res.AppleUSB = true
-			break
-		}
-	}
 
+	phoneParentIDs := make(map[string]bool)
+	phoneVIDPIDs := make(map[string]bool)
 	var adbIDs []string
 	for _, id := range ids {
 		devInst := locateDevNode(id)
@@ -61,6 +58,12 @@ func DetectUSBNetState() USBProbeResult {
 			continue
 		}
 		res.PhoneUSB = true
+		if parentID := getParentDeviceID(devInst); parentID != "" {
+			phoneParentIDs[strings.ToUpper(parentID)] = true
+		}
+		if vid, pid, ok := extractUSBVIDPID(id); ok && pid != "" {
+			phoneVIDPIDs[vid+":"+pid] = true
+		}
 		if isHDB {
 			res.HasHDBOnly = true
 		}
@@ -76,10 +79,18 @@ func DetectUSBNetState() USBProbeResult {
 		sort.Strings(adbIDs)
 		res.ADBHardwareSig = strings.Join(adbIDs, "|")
 	}
+
+	res.Adapters = detectUSBNetAdaptersWindows(phoneParentIDs, phoneVIDPIDs)
+	for _, ad := range res.Adapters {
+		if ad.Kind == "ios_usb" {
+			res.AppleUSB = true
+			break
+		}
+	}
 	return res
 }
 
-func detectUSBNetAdaptersWindows() []USBNetAdapter {
+func detectUSBNetAdaptersWindows(phoneParentIDs, phoneVIDPIDs map[string]bool) []USBNetAdapter {
 	size := uint32(16384)
 	var buf []byte
 	var err error
@@ -111,8 +122,31 @@ func detectUSBNetAdaptersWindows() []USBNetAdapter {
 		}
 		friendly := windows.UTF16PtrToString(aa.FriendlyName)
 		desc := windows.UTF16PtrToString(aa.Description)
-		kind, ok := ClassifyUSBNetAdapter(friendly, desc)
+		candKind, ok := ClassifyUSBNetAdapter(friendly, desc)
 		if !ok {
+			continue
+		}
+
+		// Hardware-verify the network interface against its Windows PnP USB instance ID so
+		// ordinary USB-C docks / wired Ethernet adapters (e.g. USB NCM Host Device, Apple PID_1402)
+		// are never mistaken for smartphones and never auto-bind the HTTP server on a LAN IP.
+		adapterGUID := windows.BytePtrToString(aa.AdapterName)
+		pnpID := readAdapterPnpInstanceID(adapterGUID)
+		hasPhoneSibling := false
+		if pnpID != "" {
+			if devInst := locateDevNode(pnpID); devInst != 0 {
+				if parentID := getParentDeviceID(devInst); parentID != "" && phoneParentIDs[strings.ToUpper(parentID)] {
+					hasPhoneSibling = true
+				}
+			}
+			if !hasPhoneSibling {
+				if vid, pid, ok := extractUSBVIDPID(pnpID); ok && pid != "" && phoneVIDPIDs[vid+":"+pid] {
+					hasPhoneSibling = true
+				}
+			}
+		}
+		kind, verified := VerifyUSBNetAdapterPnP(candKind, pnpID, hasPhoneSibling)
+		if !verified {
 			continue
 		}
 
@@ -145,6 +179,41 @@ func detectUSBNetAdaptersWindows() []USBNetAdapter {
 		}
 	}
 	return result
+}
+
+func readAdapterPnpInstanceID(adapterGUID string) string {
+	guid := strings.TrimSpace(adapterGUID)
+	if guid == "" {
+		return ""
+	}
+	keyPath := `SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}\` + guid + `\Connection`
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, keyPath, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	val, _, err := k.GetStringValue("PnpInstanceID")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(val)
+}
+
+func getParentDeviceID(devInst uint32) string {
+	if devInst == 0 || procCMGetParent.Find() != nil || procCMGetDeviceIDW.Find() != nil {
+		return ""
+	}
+	var parent uint32
+	ret, _, _ := procCMGetParent.Call(uintptr(unsafe.Pointer(&parent)), uintptr(devInst), 0)
+	if ret != 0 || parent == 0 {
+		return ""
+	}
+	buf := make([]uint16, 260)
+	ret, _, _ = procCMGetDeviceIDW.Call(uintptr(parent), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), 0)
+	if ret != 0 {
+		return ""
+	}
+	return strings.TrimSpace(syscall.UTF16ToString(buf))
 }
 
 func listPresentUSBDeviceIDsWindows() []string {

@@ -4,11 +4,15 @@
   const state = {
     usb: null,
     items: [],
+    itemsVersion: 0,
+    eventsSeenVersion: 0,
     uploads: new Map(),
     config: null,
     integrations: { sendTo: false, autoStart: false },
     miniMode: false,
     filter: 'all',
+    pairCode: '',
+    guideQrUrl: '',
   };
 
   const ICONS = {
@@ -38,6 +42,9 @@
     guideQrUrl: document.getElementById('guideQrUrl'),
     guideQrTabs: document.getElementById('guideQrTabs'),
     guideOpenPhoneBtn: document.getElementById('guideOpenPhoneBtn'),
+    guidePairRow: document.getElementById('guidePairRow'),
+    guidePairCode: document.getElementById('guidePairCode'),
+    copyPairCodeBtn: document.getElementById('copyPairCodeBtn'),
     guidePlatformTabs: document.getElementById('guidePlatformTabs'),
     activePortHint: document.getElementById('activePortHint'),
     appVersionTag: document.getElementById('appVersionTag'),
@@ -77,10 +84,13 @@
     cfgPort: document.getElementById('cfgPort'),
     cfgHdcPath: document.getElementById('cfgHdcPath'),
     cfgAdbPath: document.getElementById('cfgAdbPath'),
+    cfgPairCode: document.getElementById('cfgPairCode'),
+    resetAuthBtn: document.getElementById('resetAuthBtn'),
     prefAutoCopyPhone: document.getElementById('prefAutoCopyPhone'),
     prefAutoSyncPC: document.getElementById('prefAutoSyncPC'),
     prefMinimizeTray: document.getElementById('prefMinimizeTray'),
     prefNotify: document.getElementById('prefNotify'),
+    prefAllowWireless: document.getElementById('prefAllowWireless'),
     intSendTo: document.getElementById('intSendTo'),
     intAutoStart: document.getElementById('intAutoStart'),
     quitAppBtn: document.getElementById('quitAppBtn'),
@@ -151,6 +161,13 @@
       .replace(/"/g, '&quot;');
   }
 
+  function applyPairCode(code) {
+    state.pairCode = code || '';
+    if (els.guidePairCode) els.guidePairCode.textContent = state.pairCode || '------';
+    if (els.cfgPairCode) els.cfgPairCode.value = state.pairCode || '------';
+    if (els.guidePairRow) els.guidePairRow.hidden = !state.pairCode;
+  }
+
   function applyMiniMode(mini) {
     state.miniMode = !!mini;
     document.body.classList.toggle('mini-mode', state.miniMode);
@@ -170,6 +187,7 @@
   function updateGuideQR(targetUrl) {
     const fallbackUrl = (state.usb && state.usb.phoneUrl) || 'http://127.0.0.1:18899';
     const url = targetUrl || fallbackUrl;
+    state.guideQrUrl = url;
     if (els.guideQrUrl) els.guideQrUrl.textContent = url;
     if (els.guideQrImg) {
       els.guideQrImg.src = `/qr.png?url=${encodeURIComponent(url)}&t=${Date.now()}`;
@@ -182,25 +200,27 @@
   }
 
   function renderGuideEndpointTabs(usb) {
-    if (!els.guideQrTabs) return;
     const endpoints = Array.isArray(usb && usb.phoneUrls) ? usb.phoneUrls : [];
+    const fallback = (usb && usb.phoneUrl) || (endpoints[0] && endpoints[0].url) || 'http://127.0.0.1:18899';
+    if (!els.guideQrTabs) return fallback;
     if (endpoints.length > 1) {
       els.guideQrTabs.hidden = false;
-      const curr = (els.guideQrUrl && els.guideQrUrl.textContent) || (usb && usb.phoneUrl) || '';
+      const curr = state.guideQrUrl || (usb && usb.phoneUrl) || '';
       const hasCurr = endpoints.some((ep) => ep.url === curr);
       const activeUrl = hasCurr ? curr : endpoints[0].url;
       els.guideQrTabs.innerHTML = endpoints.map((ep) => `
         <button class="guide-qr-pill ${ep.url === activeUrl ? 'active' : ''}" data-qr-url="${escapeHtml(ep.url)}" type="button">${escapeHtml(ep.label)}</button>
       `).join('');
-    } else {
-      els.guideQrTabs.hidden = true;
-      els.guideQrTabs.innerHTML = '';
+      return activeUrl;
     }
+    els.guideQrTabs.hidden = true;
+    els.guideQrTabs.innerHTML = '';
+    return fallback;
   }
 
   function openGuideModal() {
     const usb = state.usb || {};
-    renderGuideEndpointTabs(usb);
+    const activeUrl = renderGuideEndpointTabs(usb);
     if (els.guideOpenPhoneBtn) {
       els.guideOpenPhoneBtn.hidden = !usb.canAutoOpen;
     }
@@ -211,7 +231,7 @@
     } else {
       setGuideTab('android');
     }
-    updateGuideQR(usb.phoneUrl);
+    updateGuideQR(activeUrl);
     els.guideModal.hidden = false;
   }
 
@@ -254,11 +274,10 @@
     if (usb.phoneUrl) {
       els.phoneUrlText.textContent = usb.phoneUrl.replace(/^https?:\/\//, '');
       if (els.guideUrl) els.guideUrl.textContent = usb.phoneUrl;
-      if (els.guideQrUrl) els.guideQrUrl.textContent = usb.phoneUrl;
       if (!els.guideModal.hidden) {
-        renderGuideEndpointTabs(usb);
-        if (prevUrl !== usb.phoneUrl) {
-          updateGuideQR(usb.phoneUrl);
+        const activeUrl = renderGuideEndpointTabs(usb);
+        if (!state.guideQrUrl || state.guideQrUrl !== activeUrl || prevUrl !== usb.phoneUrl) {
+          updateGuideQR(activeUrl);
         }
       }
     }
@@ -430,6 +449,7 @@
       els.prefAutoSyncPC.checked = !!cfg.autoSyncPCClipboard;
       els.prefMinimizeTray.checked = !!cfg.minimizeToTray;
       els.prefNotify.checked = !!cfg.notifyOnReceive;
+      if (els.prefAllowWireless) els.prefAllowWireless.checked = !!cfg.allowWirelessDebug;
       els.autoClipSwitch.checked = !!cfg.autoSyncPCClipboard;
     }
     if (integrations) {
@@ -440,26 +460,58 @@
   }
 
   let initialLoaded = false;
+  let initialLoading = false;
+  let initialRetryTimer = null;
+
+  async function syncLatestItems() {
+    if (!api()) return;
+    try {
+      const snap = await api().GetState();
+      const snapVer = typeof snap.itemsVersion === 'number' ? snap.itemsVersion : 0;
+      if (snapVer >= state.itemsVersion) {
+        state.items = Array.isArray(snap.items) ? snap.items : [];
+        state.itemsVersion = snapVer;
+        renderItems();
+      }
+    } catch (_) {}
+  }
+
   async function loadInitial() {
-    if (initialLoaded || !api()) return;
-    initialLoaded = true;
-    const snap = await api().GetState();
-    if (snap.serverError) {
-      els.serverErrorBanner.hidden = false;
-      els.serverErrorBanner.textContent = snap.serverError;
-    } else {
-      els.serverErrorBanner.hidden = true;
+    if (initialLoaded || initialLoading || !api()) return;
+    initialLoading = true;
+    clearTimeout(initialRetryTimer);
+    try {
+      const snap = await api().GetState();
+      if (snap.serverError) {
+        els.serverErrorBanner.hidden = false;
+        els.serverErrorBanner.textContent = snap.serverError;
+      } else {
+        els.serverErrorBanner.hidden = true;
+      }
+      if (snap.version && els.appVersionTag) {
+        els.appVersionTag.textContent = 'v' + snap.version;
+      }
+      applyMiniMode(snap.miniMode);
+      if (snap.pairCode) applyPairCode(snap.pairCode);
+      renderUSB(snap.usb);
+      const snapVer = typeof snap.itemsVersion === 'number' ? snap.itemsVersion : 0;
+      if (state.eventsSeenVersion === 0 || snapVer >= state.eventsSeenVersion) {
+        state.items = Array.isArray(snap.items) ? snap.items : [];
+        state.itemsVersion = snapVer;
+      }
+      (snap.uploads || []).forEach((u) => state.uploads.set(u.uploadId, u));
+      applyConfig(snap.config, snap.integrations);
+      renderUploads();
+      renderItems();
+      initialLoaded = true;
+      if (state.eventsSeenVersion > snapVer) {
+        syncLatestItems();
+      }
+    } catch (_) {
+      initialRetryTimer = setTimeout(loadInitial, 800);
+    } finally {
+      initialLoading = false;
     }
-    if (snap.version && els.appVersionTag) {
-      els.appVersionTag.textContent = 'v' + snap.version;
-    }
-    applyMiniMode(snap.miniMode);
-    renderUSB(snap.usb);
-    state.items = Array.isArray(snap.items) ? snap.items : [];
-    (snap.uploads || []).forEach((u) => state.uploads.set(u.uploadId, u));
-    applyConfig(snap.config, snap.integrations);
-    renderUploads();
-    renderItems();
   }
 
   function setupFileDrop() {
@@ -503,9 +555,15 @@
 
   function setupEvents() {
     setupFileDrop();
+    if (setupEvents._bound) return;
     if (window.runtime && window.runtime.EventsOn) {
+      setupEvents._bound = true;
       window.runtime.EventsOn('kuaichuan:event', (evt) => {
         if (!evt) return;
+        if (typeof evt.version === 'number' && evt.version > 0) {
+          if (evt.version > state.eventsSeenVersion) state.eventsSeenVersion = evt.version;
+          if (evt.version > state.itemsVersion) state.itemsVersion = evt.version;
+        }
         if (evt.type === 'usb_status' && evt.usb) {
           renderUSB(evt.usb);
         } else if (evt.type === 'mini_mode' && typeof evt.miniMode === 'boolean') {
@@ -624,7 +682,8 @@
         state.config.autoCopyFromPhone,
         next,
         state.config.minimizeToTray,
-        state.config.notifyOnReceive
+        state.config.notifyOnReceive,
+        !!state.config.allowWirelessDebug
       );
       applyConfig(updated, null);
       showToast(next ? '已开启：自动接管电脑 Ctrl+C' : '已关闭自动接管复制');
@@ -699,12 +758,17 @@
     }
     sendingText = true;
     els.sendTextBtn.disabled = true;
+    els.textBox.value = '';
+    els.textBox.style.height = 'auto';
     try {
       await api().SendText(text);
-      els.textBox.value = '';
-      els.textBox.style.height = 'auto';
       showToast('已发入中转篮子');
     } catch (e) {
+      if (!els.textBox.value) {
+        els.textBox.value = text;
+        els.textBox.style.height = 'auto';
+        els.textBox.style.height = Math.min(els.textBox.scrollHeight, 120) + 'px';
+      }
       showToast('发送失败：' + e);
     } finally {
       sendingText = false;
@@ -724,6 +788,15 @@
     }
   });
 
+  function readBlobAsDataURL(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('读取图片失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
   document.addEventListener('paste', async (ev) => {
     if (!api()) return;
     // Never hijack Ctrl+V into the transfer basket while Settings, Guide, or Preview modals are open.
@@ -732,29 +805,48 @@
     }
     const isTypingInput = ev.target && (ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT');
     const items = (ev.clipboardData && ev.clipboardData.items) ? Array.from(ev.clipboardData.items) : [];
-    const hasImage = items.some((it) => it.type && it.type.startsWith('image/'));
+    const hasFileItem = items.some((it) => it.kind === 'file');
+    const imageItems = items.filter((it) => it.kind === 'file' && it.type && it.type.startsWith('image/'));
     const hasPlainText = items.some((it) => it.kind === 'string' && it.type === 'text/plain');
 
-    if (hasImage) {
-      const clipItem = items.find((it) => it.type && it.type.startsWith('image/'));
-      const blob = clipItem && clipItem.getAsFile();
-      if (blob) {
-        ev.preventDefault();
-        const reader = new FileReader();
-        reader.onload = async () => {
-          try {
-            await api().SendClipboardImage('clipboard.png', blob.type, String(reader.result));
-            showToast('已粘贴截图并放入中转篮子');
-          } catch (e) {
-            showToast('粘贴截图失败：' + e);
-          }
-        };
-        reader.readAsDataURL(blob);
-        return;
+    // Check native CF_HDROP first when pasting files from Explorer (which may expose a single icon/image preview alongside files).
+    if (hasFileItem && typeof api().PasteClipboardFilesIfAny === 'function') {
+      ev.preventDefault();
+      try {
+        const fileMsg = await api().PasteClipboardFilesIfAny();
+        if (fileMsg) {
+          showToast(fileMsg);
+          return;
+        }
+      } catch (e) {
+        if (imageItems.length === 0) {
+          showToast(String(e));
+          return;
+        }
       }
     }
 
-    // Outside text inputs (or when pasting copied Explorer files without plain text), read native Windows clipboard.
+    if (imageItems.length > 0) {
+      ev.preventDefault();
+      let sentCount = 0;
+      for (const clipItem of imageItems) {
+        const blob = clipItem.getAsFile();
+        if (!blob) continue;
+        try {
+          const dataUrl = await readBlobAsDataURL(blob);
+          await api().SendClipboardImage('', blob.type || '', dataUrl);
+          sentCount++;
+        } catch (e) {
+          showToast('粘贴图片失败：' + e);
+        }
+      }
+      if (sentCount > 0) {
+        showToast(sentCount === 1 ? '已粘贴截图并放入中转篮子' : `已粘贴 ${sentCount} 张图片并放入中转篮子`);
+      }
+      return;
+    }
+
+    // Outside text inputs (or when pasting non-text native clipboard content), read native Windows clipboard.
     if (!isTypingInput || !hasPlainText) {
       ev.preventDefault();
       try {
@@ -935,10 +1027,42 @@
       try {
         const def = await api().ResetAllSettings();
         applyConfig(def, null);
+        if (api().GetPairCode) {
+          const nextCode = await api().GetPairCode();
+          applyPairCode(nextCode);
+        }
         els.serverErrorBanner.hidden = true;
         showToast('已一键恢复全部默认设置并即时生效');
       } catch (e) {
         showToast('恢复默认设置失败：' + e);
+      }
+    });
+  }
+
+  if (els.copyPairCodeBtn) {
+    els.copyPairCodeBtn.addEventListener('click', async () => {
+      if (!api() || !state.pairCode) return;
+      try {
+        await api().CopyText(state.pairCode);
+        showToast('已复制 6 位配对码：' + state.pairCode);
+      } catch (e) {
+        showToast('复制失败：' + e);
+      }
+    });
+  }
+
+  if (els.resetAuthBtn) {
+    els.resetAuthBtn.addEventListener('click', async () => {
+      if (!api() || !api().ResetAuthSecret) return;
+      try {
+        const nextCode = await api().ResetAuthSecret();
+        applyPairCode(nextCode);
+        if (els.guideModal && !els.guideModal.hidden) {
+          updateGuideQR(els.guideQrUrl && els.guideQrUrl.textContent);
+        }
+        showToast('访问密钥已重置，新配对码：' + nextCode);
+      } catch (e) {
+        showToast('重置访问密钥失败：' + e);
       }
     });
   }
@@ -957,6 +1081,10 @@
         showToast('端口范围需在 1024–65535 之间（填 0 或留空为自动）');
         return;
       }
+      if (port === 5037 || port === 8710) {
+        showToast('5037 和 8710 为手机调试系统保留端口，请换用其他端口');
+        return;
+      }
     }
     const hdcPath = els.cfgHdcPath.value.trim();
     const adbPath = els.cfgAdbPath ? els.cfgAdbPath.value.trim() : '';
@@ -966,7 +1094,8 @@
         els.prefAutoCopyPhone.checked,
         els.prefAutoSyncPC.checked,
         els.prefMinimizeTray.checked,
-        els.prefNotify.checked
+        els.prefNotify.checked,
+        els.prefAllowWireless ? els.prefAllowWireless.checked : false
       );
       applyConfig(updated, null);
       els.serverErrorBanner.hidden = true;
@@ -979,10 +1108,13 @@
 
   setupEvents();
   window.addEventListener('DOMContentLoaded', () => {
-    setupFileDrop();
+    setupEvents();
     loadInitial();
   });
-  window.addEventListener('load', setupFileDrop);
+  window.addEventListener('load', () => {
+    setupEvents();
+    loadInitial();
+  });
   if (document.readyState !== 'loading') {
     loadInitial();
   }

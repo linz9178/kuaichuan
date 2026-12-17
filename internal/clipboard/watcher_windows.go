@@ -37,6 +37,8 @@ var (
 	procSetClipboardData           = user32.NewProc("SetClipboardData")
 	procIsClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
 	procRegisterClipboardFormatW   = user32.NewProc("RegisterClipboardFormatW")
+	procCreateWindowExW            = user32.NewProc("CreateWindowExW")
+	procDestroyWindow              = user32.NewProc("DestroyWindow")
 
 	procGlobalAlloc   = kernel32.NewProc("GlobalAlloc")
 	procGlobalFree    = kernel32.NewProc("GlobalFree")
@@ -46,7 +48,12 @@ var (
 	procRtlMoveMemory = kernel32.NewProc("RtlMoveMemory")
 
 	procDragQueryFileW = shell32.NewProc("DragQueryFileW")
+
+	errClipboardBusy  = errors.New("无法访问系统剪贴板")
+	errClipboardEmpty = errors.New("剪贴板中没有可发送的文本、图片或文件")
 )
+
+const hwndMessage = ^uintptr(2) // (HWND)-3
 
 func getClipboardSeq() uint32 {
 	ret, _, _ := procGetClipboardSequenceNumber.Call()
@@ -56,10 +63,15 @@ func getClipboardSeq() uint32 {
 // Start begins polling Windows clipboard sequence changes every 350ms.
 func (w *Watcher) Start() {
 	w.mu.Lock()
+	if w.stopped || w.started {
+		w.mu.Unlock()
+		return
+	}
+	w.started = true
 	w.lastSeq = getClipboardSeq()
+	w.wg.Add(1)
 	w.mu.Unlock()
 
-	w.wg.Add(1)
 	go func() {
 		defer w.wg.Done()
 		ticker := time.NewTicker(350 * time.Millisecond)
@@ -76,18 +88,34 @@ func (w *Watcher) Start() {
 	}()
 }
 
-// Stop halts clipboard polling.
+// Stop halts clipboard polling with a bounded wait so shutdown cannot hang on external callbacks.
 func (w *Watcher) Stop() {
+	w.mu.Lock()
+	w.stopped = true
+	w.mu.Unlock()
+
 	w.stopOnce.Do(func() {
 		close(w.stopCh)
 	})
-	w.wg.Wait()
+	done := make(chan struct{})
+	go func() {
+		w.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+type rawClipboardSnapshot struct {
+	kind  string
+	paths []string
+	dib   []byte
+	text  string
 }
 
 func (w *Watcher) checkOnce() {
-	w.clipMu.Lock()
-	defer w.clipMu.Unlock()
-
 	seq := getClipboardSeq()
 	w.mu.Lock()
 	enabled := w.enabled
@@ -99,38 +127,65 @@ func (w *Watcher) checkOnce() {
 	if w.ignoreSeq != 0 && seq == w.ignoreSeq {
 		w.ignoreSeq = 0
 		w.lastSeq = seq
+		w.retrySeq = 0
+		w.retryCount = 0
 		w.mu.Unlock()
 		return
 	}
-	w.lastSeq = seq
 	w.mu.Unlock()
 
 	if !enabled {
+		w.mu.Lock()
+		w.lastSeq = seq
+		w.retrySeq = 0
+		w.retryCount = 0
+		w.mu.Unlock()
 		return
 	}
 
-	payload, err := w.readCurrentLocked()
+	raw, err := w.readRawSnapshot()
+	if errors.Is(err, errClipboardBusy) {
+		w.mu.Lock()
+		if w.retrySeq != seq {
+			w.retrySeq = seq
+			w.retryCount = 1
+		} else {
+			w.retryCount++
+			if w.retryCount >= 3 {
+				w.lastSeq = seq
+				w.retrySeq = 0
+				w.retryCount = 0
+			}
+		}
+		w.mu.Unlock()
+		return
+	}
+
+	w.mu.Lock()
+	w.lastSeq = seq
+	w.retrySeq = 0
+	w.retryCount = 0
+	w.mu.Unlock()
+
 	if err != nil {
 		return
 	}
 
+	// Decode heavy CF_DIB -> PNG and compute digest completely outside clipMu and OS clipboard lock.
+	payload, err := decodeRawSnapshot(raw)
+	if err != nil {
+		return
+	}
 	digest := payloadDigest(payload)
 	if digest == "" {
 		return
 	}
 
 	w.mu.Lock()
-	if payload.Kind == KindText && w.ignoreText == digest {
-		w.ignoreText = ""
-		w.lastDigest = digest
+	if w.isSelfSuppressedLocked(time.Now(), digest) {
 		w.mu.Unlock()
 		return
 	}
-	if w.lastDigest == digest {
-		w.mu.Unlock()
-		return
-	}
-	w.lastDigest = digest
 	cb := w.onCapture
 	w.mu.Unlock()
 
@@ -141,31 +196,51 @@ func (w *Watcher) checkOnce() {
 
 // ReadCurrent reads the current Windows clipboard content (files, screenshot image, or text).
 func (w *Watcher) ReadCurrent() (Payload, error) {
-	w.clipMu.Lock()
-	defer w.clipMu.Unlock()
-	return w.readCurrentLocked()
+	raw, err := w.readRawSnapshot()
+	if err != nil {
+		return Payload{}, err
+	}
+	return decodeRawSnapshot(raw)
 }
 
-func (w *Watcher) readCurrentLocked() (Payload, error) {
+// ReadFilesOnly reads CF_HDROP file/folder paths if currently present on the Windows clipboard.
+func (w *Watcher) ReadFilesOnly() ([]string, error) {
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardWithRetry() {
-		return Payload{}, errors.New("无法访问系统剪贴板")
+	if !openClipboardWithRetry(0) {
+		return nil, errClipboardBusy
+	}
+	defer procCloseClipboard.Call()
+
+	if hasFormat(cfHDrop) {
+		return readHDropLocked(), nil
+	}
+	return nil, nil
+}
+
+func (w *Watcher) readRawSnapshot() (rawClipboardSnapshot, error) {
+	w.clipMu.Lock()
+	defer w.clipMu.Unlock()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if !openClipboardWithRetry(0) {
+		return rawClipboardSnapshot{}, errClipboardBusy
 	}
 	defer procCloseClipboard.Call()
 
 	if hasFormat(cfHDrop) {
 		if paths := readHDropLocked(); len(paths) > 0 {
-			return Payload{Kind: KindFiles, Paths: paths}, nil
+			return rawClipboardSnapshot{kind: KindFiles, paths: paths}, nil
 		}
 	}
 
 	if hasFormat(cfDIB) {
 		if dib := readGlobalBytesLocked(cfDIB); len(dib) > 0 {
-			if pngBytes, err := DecodeDIBToPNG(dib); err == nil {
-				return Payload{Kind: KindImage, PNG: pngBytes}, nil
-			}
+			return rawClipboardSnapshot{kind: KindImage, dib: dib}, nil
 		}
 	}
 
@@ -173,35 +248,79 @@ func (w *Watcher) readCurrentLocked() (Payload, error) {
 		if raw := readGlobalBytesLocked(cfUnicodeText); len(raw) >= 2 {
 			text := decodeUTF16Z(raw)
 			if strings.TrimSpace(text) != "" {
-				return Payload{Kind: KindText, Text: text}, nil
+				return rawClipboardSnapshot{kind: KindText, text: text}, nil
 			}
 		}
 	}
 
-	return Payload{}, errors.New("剪贴板中没有可发送的文本、图片或文件")
+	return rawClipboardSnapshot{}, errClipboardEmpty
+}
+
+func decodeRawSnapshot(raw rawClipboardSnapshot) (Payload, error) {
+	switch raw.kind {
+	case KindFiles:
+		return Payload{Kind: KindFiles, Paths: raw.paths}, nil
+	case KindImage:
+		pngBytes, err := DecodeDIBToPNG(raw.dib)
+		if err != nil {
+			return Payload{}, err
+		}
+		return Payload{Kind: KindImage, PNG: pngBytes}, nil
+	case KindText:
+		return Payload{Kind: KindText, Text: raw.text}, nil
+	default:
+		return Payload{}, errClipboardEmpty
+	}
+}
+
+func createClipboardOwnerWindow() uintptr {
+	className, err1 := syscall.UTF16PtrFromString("STATIC")
+	winName, err2 := syscall.UTF16PtrFromString("")
+	if err1 != nil || err2 != nil {
+		return 0
+	}
+	hwnd, _, _ := procCreateWindowExW.Call(
+		0,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(winName)),
+		0, 0, 0, 0, 0,
+		hwndMessage, 0, 0, 0,
+	)
+	return hwnd
 }
 
 // WriteText writes Unicode text to the Windows clipboard and suppresses watcher echo.
 func (w *Watcher) WriteText(text string) error {
-	data := EncodeUTF16Z(text)
+	cleanText := sanitizeClipboardText(text)
+	data := EncodeUTF16Z(cleanText)
+	digest := hashText(cleanText)
+
 	w.clipMu.Lock()
 	defer w.clipMu.Unlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardWithRetry() {
+	owner := createClipboardOwnerWindow()
+	if owner != 0 {
+		defer procDestroyWindow.Call(owner)
+	}
+	if !openClipboardWithRetry(owner) {
 		return errors.New("无法打开系统剪贴板，请重试")
 	}
-	procEmptyClipboard.Call()
-	err := setGlobalClipboardDataLocked(cfUnicodeText, data)
-	procCloseClipboard.Call()
-	if err != nil {
-		return err
+	ret, _, _ := procEmptyClipboard.Call()
+	if ret == 0 {
+		procCloseClipboard.Call()
+		return errors.New("清空系统剪贴板失败")
 	}
-	w.MarkSelfText(text)
-	w.MarkSelfDigest(hashText(text))
-	w.MarkSelfSeq(getClipboardSeq())
-	return nil
+	err := setGlobalClipboardDataLocked(cfUnicodeText, data)
+	var seq uint32
+	if err == nil {
+		seq = getClipboardSeq()
+		w.MarkSelfDigest(digest)
+		w.MarkSelfSeq(seq)
+	}
+	procCloseClipboard.Call()
+	return err
 }
 
 // WriteFiles writes one or more local file/folder paths as CF_HDROP (plus DROPEFFECT_COPY) to the Windows clipboard.
@@ -221,27 +340,34 @@ func (w *Watcher) WriteFiles(paths []string) error {
 	if err != nil {
 		return err
 	}
+	digest := hashText(strings.Join(valid, "\n"))
 
 	w.clipMu.Lock()
 	defer w.clipMu.Unlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardWithRetry() {
+	owner := createClipboardOwnerWindow()
+	if owner != 0 {
+		defer procDestroyWindow.Call(owner)
+	}
+	if !openClipboardWithRetry(owner) {
 		return errors.New("无法打开系统剪贴板，请重试")
 	}
-	procEmptyClipboard.Call()
+	ret, _, _ := procEmptyClipboard.Call()
+	if ret == 0 {
+		procCloseClipboard.Call()
+		return errors.New("清空系统剪贴板失败")
+	}
 	err = setGlobalClipboardDataLocked(cfHDrop, dropData)
 	if err == nil {
 		setPreferredDropEffectLocked(dropEffectCopy)
+		seq := getClipboardSeq()
+		w.MarkSelfDigest(digest)
+		w.MarkSelfSeq(seq)
 	}
 	procCloseClipboard.Call()
-	if err != nil {
-		return err
-	}
-	w.MarkSelfDigest(hashText(strings.Join(valid, "\n")))
-	w.MarkSelfSeq(getClipboardSeq())
-	return nil
+	return err
 }
 
 // WriteImageFile writes an image file as BOTH CF_HDROP and CF_DIB in one clipboard transaction so users can
@@ -257,39 +383,46 @@ func (w *Watcher) WriteImageFile(path string) error {
 	}
 	// Best-effort CF_DIB encoding: if format is unsupported (e.g. HEIC/WebP/SVG), CF_HDROP still succeeds.
 	dibData, _ := EncodeFileToDIB(clean)
+	digest := hashText(clean)
 
 	w.clipMu.Lock()
 	defer w.clipMu.Unlock()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	if !openClipboardWithRetry() {
+	owner := createClipboardOwnerWindow()
+	if owner != 0 {
+		defer procDestroyWindow.Call(owner)
+	}
+	if !openClipboardWithRetry(owner) {
 		return errors.New("无法打开系统剪贴板，请重试")
 	}
-	procEmptyClipboard.Call()
+	ret, _, _ := procEmptyClipboard.Call()
+	if ret == 0 {
+		procCloseClipboard.Call()
+		return errors.New("清空系统剪贴板失败")
+	}
 	err = setGlobalClipboardDataLocked(cfHDrop, dropData)
 	if err == nil {
 		setPreferredDropEffectLocked(dropEffectCopy)
 		if len(dibData) > 0 {
 			_ = setGlobalClipboardDataLocked(cfDIB, dibData)
 		}
+		seq := getClipboardSeq()
+		w.MarkSelfDigest(digest)
+		w.MarkSelfSeq(seq)
 	}
 	procCloseClipboard.Call()
-	if err != nil {
-		return err
-	}
-	w.MarkSelfDigest(hashText(clean))
-	w.MarkSelfSeq(getClipboardSeq())
-	return nil
+	return err
 }
 
-func openClipboardWithRetry() bool {
-	for i := 0; i < 6; i++ {
-		ret, _, _ := procOpenClipboard.Call(0)
+func openClipboardWithRetry(owner uintptr) bool {
+	for i := 0; i < 15; i++ {
+		ret, _, _ := procOpenClipboard.Call(owner)
 		if ret != 0 {
 			return true
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond)
 	}
 	return false
 }

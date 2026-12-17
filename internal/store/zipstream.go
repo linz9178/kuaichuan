@@ -15,8 +15,14 @@ import (
 const zipCopyBufSize = 256 * 1024
 
 // StreamFolderZip writes dirPath as an uncompressed (Store) UTF-8 ZIP archive directly to w.
+// Root symlinks/junctions explicitly chosen by the user are resolved once; nested symlinks are skipped.
+// Central directory is written only when every entry succeeds so broken streams never appear valid.
 func StreamFolderZip(w io.Writer, dirPath string) error {
-	info, err := os.Stat(dirPath)
+	realDir, err := resolveRealPath(dirPath)
+	if err != nil {
+		return err
+	}
+	info, err := os.Stat(realDir)
 	if err != nil {
 		return err
 	}
@@ -25,52 +31,58 @@ func StreamFolderZip(w io.Writer, dirPath string) error {
 	}
 
 	zw := zip.NewWriter(w)
-	defer zw.Close()
-
 	buf := make([]byte, zipCopyBufSize)
-	if err := writeDirToZip(zw, dirPath, "", buf); err != nil {
+	if err := writeDirToZip(zw, realDir, "", buf); err != nil {
 		return err
 	}
 	return zw.Close()
 }
 
 // StreamBatchZip streams multiple files, images, and folders into one uncompressed (Store) ZIP archive.
+// Any missing, unreadable, or truncated entry aborts without writing a valid central directory.
 func StreamBatchZip(w io.Writer, items []Item) error {
 	if len(items) == 0 {
 		return errors.New("no items to package")
 	}
 	zw := zip.NewWriter(w)
-	defer zw.Close()
-
 	buf := make([]byte, zipCopyBufSize)
 	used := make(map[string]struct{})
+	written := 0
 
 	for _, it := range items {
 		if it.LocalPath == "" {
-			continue
+			return fmt.Errorf("item %s has empty local path", it.ID)
 		}
 		if it.Kind == KindFolder {
-			fi, err := os.Stat(it.LocalPath)
-			if err != nil || !fi.IsDir() {
-				continue
-			}
-			folderName := uniqueZipName(used, SanitizeFilename(it.Name))
-			if err := writeDirToZip(zw, it.LocalPath, folderName, buf); err != nil {
+			realDir, err := resolveRealPath(it.LocalPath)
+			if err != nil {
 				return err
 			}
+			fi, err := os.Stat(realDir)
+			if err != nil {
+				return err
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("folder item %s is no longer a directory", it.Name)
+			}
+			folderName := uniqueZipName(used, SanitizeFilename(it.Name))
+			if err := writeDirToZip(zw, realDir, folderName, buf); err != nil {
+				return err
+			}
+			written++
 			continue
 		}
 
 		if it.Kind == KindFile || it.Kind == KindImage {
-			fi, err := os.Stat(it.LocalPath)
-			if err != nil || fi.IsDir() {
-				continue
-			}
 			fileName := uniqueZipName(used, SanitizeFilename(it.Name))
-			if err := writeFileToZip(zw, it.LocalPath, fileName, fi, buf); err != nil {
+			if err := writeFileToZip(zw, it.LocalPath, fileName, buf); err != nil {
 				return err
 			}
+			written++
 		}
+	}
+	if written == 0 {
+		return errors.New("no valid items to package")
 	}
 	return zw.Close()
 }
@@ -78,27 +90,26 @@ func StreamBatchZip(w io.Writer, items []Item) error {
 func writeDirToZip(zw *zip.Writer, dirPath, prefix string, buf []byte) error {
 	return filepath.WalkDir(dirPath, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			if errors.Is(walkErr, fs.ErrPermission) {
-				return nil
-			}
 			return walkErr
 		}
 		if p == dirPath {
 			if prefix != "" {
-				if fi, err := d.Info(); err == nil {
-					hdr := &zip.FileHeader{
-						Name:   prefix + "/",
-						Method: zip.Store,
-						Flags:  0x800,
-					}
-					hdr.Modified = fi.ModTime()
-					_, err := zw.CreateHeader(hdr)
+				fi, err := d.Info()
+				if err != nil {
 					return err
 				}
+				hdr := &zip.FileHeader{
+					Name:   prefix + "/",
+					Method: zip.Store,
+					Flags:  0x800,
+				}
+				hdr.Modified = fi.ModTime()
+				_, err = zw.CreateHeader(hdr)
+				return err
 			}
 			return nil
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -116,9 +127,6 @@ func writeDirToZip(zw *zip.Writer, dirPath, prefix string, buf []byte) error {
 
 		fi, err := d.Info()
 		if err != nil {
-			if errors.Is(err, fs.ErrPermission) {
-				return nil
-			}
 			return err
 		}
 
@@ -133,19 +141,25 @@ func writeDirToZip(zw *zip.Writer, dirPath, prefix string, buf []byte) error {
 			return err
 		}
 
-		return writeFileToZip(zw, p, relSlash, fi, buf)
+		return writeFileToZip(zw, p, relSlash, buf)
 	})
 }
 
-func writeFileToZip(zw *zip.Writer, filePath, zipName string, fi os.FileInfo, buf []byte) error {
+func writeFileToZip(zw *zip.Writer, filePath, zipName string, buf []byte) error {
 	f, err := os.Open(filePath)
 	if err != nil {
-		if errors.Is(err, fs.ErrPermission) || errors.Is(err, fs.ErrNotExist) {
-			return nil
-		}
 		return err
 	}
 	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return fmt.Errorf("expected regular file for %s, got directory", zipName)
+	}
+	expectedSize := fi.Size()
 
 	hdr, err := zip.FileInfoHeader(fi)
 	if err != nil {
@@ -159,8 +173,14 @@ func writeFileToZip(zw *zip.Writer, filePath, zipName string, fi os.FileInfo, bu
 	if err != nil {
 		return err
 	}
-	_, err = io.CopyBuffer(entryW, f, buf)
-	return err
+	n, err := io.CopyBuffer(entryW, f, buf)
+	if err != nil {
+		return err
+	}
+	if n != expectedSize {
+		return fmt.Errorf("file %s size changed while streaming (%d != %d)", zipName, n, expectedSize)
+	}
+	return nil
 }
 
 func uniqueZipName(used map[string]struct{}, name string) string {

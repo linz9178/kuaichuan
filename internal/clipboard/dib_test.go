@@ -3,10 +3,15 @@ package clipboard
 import (
 	"bytes"
 	"encoding/binary"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -163,7 +168,60 @@ func TestDecodeDIB32BitfieldsCustomRGBAMasks(t *testing.T) {
 	// Verify MarkSelfDigest records digest cleanly without panicking.
 	w := NewWatcher(false, nil)
 	w.MarkSelfDigest("abc123")
-	if w.lastDigest != "abc123" {
-		t.Fatalf("expected lastDigest updated, got %q", w.lastDigest)
+	if w.selfDigest != "abc123" {
+		t.Fatalf("expected selfDigest updated, got %q", w.selfDigest)
+	}
+}
+
+func TestWIN04EncodeFileToDIBRejectsOversizedHeaderBeforeDecode(t *testing.T) {
+	// Craft a minimal 33-byte PNG signature + IHDR declaring 10000x10000 (no IDAT needed because
+	// image.DecodeConfig stops after IHDR and must reject before full pixel allocation).
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'})
+	// IHDR length = 13
+	buf.Write([]byte{0, 0, 0, 13})
+	buf.WriteString("IHDR")
+	var ihdr [13]byte
+	binary.BigEndian.PutUint32(ihdr[0:4], 10000) // width > maxDIBWidth
+	binary.BigEndian.PutUint32(ihdr[4:8], 10000) // height > maxDIBHeight
+	ihdr[8] = 8                                  // bit depth
+	ihdr[9] = 6                                  // RGBA
+	buf.Write(ihdr[:])
+	crc := crc32.ChecksumIEEE(append([]byte("IHDR"), ihdr[:]...))
+	var crcBytes [4]byte
+	binary.BigEndian.PutUint32(crcBytes[:], crc)
+	buf.Write(crcBytes[:])
+
+	p := filepath.Join(t.TempDir(), "bomb.png")
+	if err := os.WriteFile(p, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := EncodeFileToDIB(p)
+	if err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("expected oversized header rejected before full decode, got err=%v", err)
+	}
+}
+
+func TestWIN02AndWIN05SanitizeNULAndTTLEchoSuppression(t *testing.T) {
+	if got := sanitizeClipboardText("abc\x00def\x00"); got != "abcdef" {
+		t.Fatalf("expected NUL bytes stripped cleanly, got %q", got)
+	}
+
+	w := NewWatcher(true, nil)
+	w.MarkSelfText("hello\x00world")
+	d := hashText("helloworld")
+
+	now := time.Now()
+	w.mu.Lock()
+	suppressedNow := w.isSelfSuppressedLocked(now, d)
+	w.selfDigestUntil = now.Add(-1 * time.Millisecond)
+	suppressedAfterTTL := w.isSelfSuppressedLocked(now, d)
+	w.mu.Unlock()
+
+	if !suppressedNow {
+		t.Fatalf("expected immediate echo suppressed within TTL")
+	}
+	if suppressedAfterTTL {
+		t.Fatalf("expected deliberate re-copy allowed once TTL expires")
 	}
 }

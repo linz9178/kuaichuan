@@ -1,13 +1,30 @@
 (() => {
+  const memoryStore = new Map();
+  function safeStorageGet(key) {
+    try {
+      const v = window.localStorage && window.localStorage.getItem(key);
+      if (v !== null && v !== undefined) return v;
+    } catch (_) {}
+    return memoryStore.has(key) ? memoryStore.get(key) : null;
+  }
+  function safeStorageSet(key, val) {
+    memoryStore.set(key, String(val));
+    try {
+      if (window.localStorage) window.localStorage.setItem(key, String(val));
+    } catch (_) {}
+  }
+
   const clientIdKey = 'kuaichuan_client_id';
-  let clientId = localStorage.getItem(clientIdKey);
+  let clientId = safeStorageGet(clientIdKey);
   if (!clientId) {
     clientId = 'm_' + Math.random().toString(36).slice(2, 12);
-    localStorage.setItem(clientIdKey, clientId);
+    safeStorageSet(clientIdKey, clientId);
   }
 
   const state = {
     items: [],
+    itemsVersion: 0,
+    latestWsVersion: 0,
     filter: 'all',
     chunkSize: 4 * 1024 * 1024,
     uploads: new Map(),
@@ -15,6 +32,7 @@
     activeUploadCount: 0,
     maxConcurrentFiles: 2,
     ws: null,
+    authBlocked: false,
   };
 
   const ICONS = {
@@ -50,6 +68,10 @@
     lightboxCopy: document.getElementById('lightboxCopy'),
     lightboxDownload: document.getElementById('lightboxDownload'),
     lightboxClose: document.getElementById('lightboxClose'),
+    pairModal: document.getElementById('pairModal'),
+    pairCodeInput: document.getElementById('pairCodeInput'),
+    pairSubmitBtn: document.getElementById('pairSubmitBtn'),
+    pairError: document.getElementById('pairError'),
     toast: document.getElementById('toast'),
   };
 
@@ -120,47 +142,237 @@
   if (els.pwaTipText && isIOS) {
     els.pwaTipText.innerHTML = '<strong>添加到主屏幕随时用：</strong>打开浏览器底部「分享 → 添加到主屏幕」，以后插线点图标即可秒开。';
   }
-  if (!isStandalone && !localStorage.getItem('kuaichuan_hide_tip')) {
+  if (!isStandalone && !safeStorageGet('kuaichuan_hide_tip')) {
     els.pwaTip.hidden = false;
   }
   els.dismissTipBtn.addEventListener('click', () => {
     els.pwaTip.hidden = true;
-    localStorage.setItem('kuaichuan_hide_tip', '1');
+    safeStorageSet('kuaichuan_hide_tip', '1');
   });
 
   let swReg = null;
+  let pendingSWWorker = null;
+  let allowSWReload = false;
+  let reloadedForSW = false;
+
+  function isPageIdleForSWUpdate() {
+    if (state.uploadQueue.length > 0 || state.activeUploadCount > 0) return false;
+    for (const t of state.uploads.values()) {
+      if (t.status === 'uploading' || t.status === 'queued') return false;
+    }
+    if (els.textInput && els.textInput.value.trim()) return false;
+    return true;
+  }
+
+  function tryActivatePendingSW() {
+    if (!pendingSWWorker || !isPageIdleForSWUpdate()) return;
+    const worker = pendingSWWorker;
+    pendingSWWorker = null;
+    allowSWReload = true;
+    try {
+      worker.postMessage({ type: 'SKIP_WAITING' });
+    } catch (_) {}
+  }
+
   if ('serviceWorker' in navigator && window.isSecureContext) {
     const hadController = !!navigator.serviceWorker.controller;
-    let reloadedForSW = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController && !reloadedForSW) {
+      if (hadController && allowSWReload && !reloadedForSW) {
         reloadedForSW = true;
         window.location.reload();
       }
     });
     navigator.serviceWorker.register('/sw.js').then((reg) => {
       swReg = reg;
+      const handleWaiting = (worker) => {
+        if (!worker || !navigator.serviceWorker.controller) return;
+        pendingSWWorker = worker;
+        if (isPageIdleForSWUpdate()) {
+          tryActivatePendingSW();
+        } else {
+          showToast('发现新版本，将在传输完成后自动更新');
+        }
+      };
+      if (reg.waiting) {
+        handleWaiting(reg.waiting);
+      }
+      reg.addEventListener('updatefound', () => {
+        const next = reg.installing;
+        if (!next) return;
+        next.addEventListener('statechange', () => {
+          if (next.state === 'installed') {
+            handleWaiting(next);
+          }
+        });
+      });
       reg.update().catch(() => {});
     }).catch(() => {});
   }
 
-  async function fetchState(manual) {
-    try {
-      const resp = await fetch('/api/v1/state', { cache: 'no-store' });
-      if (!resp.ok) throw new Error('HTTP ' + resp.status);
-      const data = await resp.json();
-      state.items = Array.isArray(data.items) ? data.items : [];
-      if (data.config && data.config.chunkSizeMB) {
-        state.chunkSize = data.config.chunkSizeMB * 1024 * 1024;
-      }
-      if (data.usb && data.usb.osVersion) {
-        els.deviceInfo.textContent = data.usb.osVersion;
-      }
-      renderItems();
-      if (manual) showToast('已刷新');
-    } catch (e) {
-      if (manual) showToast('刷新失败，请检查 USB 连接');
+  function showPairModal(errMsg) {
+    state.authBlocked = true;
+    clearTimeout(wsRetryTimer);
+    clearTimeout(bootRetryTimer);
+    if (state.ws) {
+      const old = state.ws;
+      state.ws = null;
+      old.onclose = null;
+      old.onerror = null;
+      try { old.close(); } catch (_) {}
     }
+    setConnStatus(false, '待配对验证');
+    if (els.pairError) {
+      if (errMsg) {
+        els.pairError.textContent = errMsg;
+        els.pairError.hidden = false;
+      } else {
+        els.pairError.hidden = true;
+      }
+    }
+    if (els.pairModal) {
+      els.pairModal.hidden = false;
+      if (els.pairCodeInput) {
+        setTimeout(() => els.pairCodeInput.focus(), 50);
+      }
+    }
+  }
+
+  async function submitPairCode() {
+    if (!els.pairCodeInput) return;
+    const code = els.pairCodeInput.value.replace(/\D/g, '').trim();
+    if (code.length !== 6) {
+      if (els.pairError) {
+        els.pairError.textContent = '请输入 6 位数字配对码';
+        els.pairError.hidden = false;
+      }
+      return;
+    }
+    if (els.pairSubmitBtn) els.pairSubmitBtn.disabled = true;
+    if (els.pairError) els.pairError.hidden = true;
+    try {
+      const resp = await fetch('/api/v1/auth/pair', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        if (els.pairError) {
+          els.pairError.textContent = (data && data.error) || '配对失败，请重试';
+          els.pairError.hidden = false;
+        }
+        return;
+      }
+      state.authBlocked = false;
+      els.pairCodeInput.value = '';
+      if (els.pairModal) els.pairModal.hidden = true;
+      showToast('配对成功，已建立安全会话');
+      wsRetryMs = 1000;
+      connectWS(true);
+      fetchState(false);
+    } catch (_) {
+      if (els.pairError) {
+        els.pairError.textContent = '网络异常，请检查 USB 连接';
+        els.pairError.hidden = false;
+      }
+    } finally {
+      if (els.pairSubmitBtn) els.pairSubmitBtn.disabled = false;
+    }
+  }
+
+  if (els.pairSubmitBtn) {
+    els.pairSubmitBtn.addEventListener('click', submitPairCode);
+  }
+  if (els.pairCodeInput) {
+    els.pairCodeInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        submitPairCode();
+      }
+    });
+  }
+
+  async function checkAuthRequired() {
+    try {
+      const resp = await fetch('/api/v1/health', { cache: 'no-store' });
+      if (!resp.ok) return false;
+      const data = await resp.json();
+      if (data && data.authRequired && !data.authorized) {
+        showPairModal();
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  let fetchSeq = 0;
+  let inFlightFetch = null;
+  let initialStateLoaded = false;
+  let bootRetryTimer = null;
+  let bootRetryMs = 1000;
+
+  function scheduleBootFetch() {
+    clearTimeout(bootRetryTimer);
+    if (initialStateLoaded || state.authBlocked) return;
+    bootRetryTimer = setTimeout(async () => {
+      const ok = await fetchState(false);
+      if (!ok && !initialStateLoaded && !state.authBlocked) {
+        bootRetryMs = Math.min(bootRetryMs * 1.5, 5000);
+        scheduleBootFetch();
+      }
+    }, bootRetryMs);
+  }
+
+  async function fetchState(manual) {
+    if (!manual && inFlightFetch) {
+      return inFlightFetch;
+    }
+    const reqSeq = ++fetchSeq;
+    const p = (async () => {
+      try {
+        const resp = await fetch('/api/v1/state', { cache: 'no-store' });
+        if (resp.status === 401) {
+          showPairModal();
+          return false;
+        }
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const data = await resp.json();
+        const snapVer = typeof data.itemsVersion === 'number' ? data.itemsVersion : 0;
+        const newerEventArrived = state.latestWsVersion > 0 && snapVer < state.latestWsVersion;
+        if (!newerEventArrived && (reqSeq === fetchSeq || !initialStateLoaded) && (snapVer >= state.itemsVersion || snapVer === 0)) {
+          state.items = Array.isArray(data.items) ? data.items : [];
+          if (snapVer > state.itemsVersion) {
+            state.itemsVersion = snapVer;
+          }
+          renderItems();
+        }
+        if (data.config && data.config.chunkSizeMB) {
+          state.chunkSize = data.config.chunkSizeMB * 1024 * 1024;
+        }
+        if (data.usb && data.usb.osVersion) {
+          els.deviceInfo.textContent = data.usb.osVersion;
+        }
+        initialStateLoaded = true;
+        bootRetryMs = 1000;
+        clearTimeout(bootRetryTimer);
+        if (manual) showToast('已刷新');
+        if (newerEventArrived) {
+          setTimeout(() => fetchState(false), 50);
+        }
+        return true;
+      } catch (e) {
+        if (manual) showToast('刷新失败，请检查 USB 连接');
+        return false;
+      } finally {
+        if (inFlightFetch === p) {
+          inFlightFetch = null;
+        }
+      }
+    })();
+    if (!manual) {
+      inFlightFetch = p;
+    }
+    return p;
   }
 
   function setConnStatus(ok, label) {
@@ -201,6 +413,10 @@
     ws.onmessage = (ev) => {
       try {
         const msg = JSON.parse(ev.data);
+        if (typeof msg.version === 'number' && msg.version > 0) {
+          if (msg.version > state.latestWsVersion) state.latestWsVersion = msg.version;
+          if (msg.version > state.itemsVersion) state.itemsVersion = msg.version;
+        }
         if (msg.type === 'item_added' && msg.payload) {
           if (!state.items.some((x) => x.id === msg.payload.id)) {
             state.items.unshift(msg.payload);
@@ -220,12 +436,17 @@
           renderItems();
         } else if (msg.type === 'usb_status' && msg.payload && msg.payload.osVersion) {
           els.deviceInfo.textContent = msg.payload.osVersion;
+        } else if (msg.type === 'server_restarted') {
+          setConnStatus(false, '服务切换中');
+          showToast('电脑端口已切换，正在重新连接...');
         }
       } catch (e) {}
     };
 
-    ws.onclose = () => {
+    ws.onclose = async () => {
       state.ws = null;
+      if (state.authBlocked) return;
+      if (await checkAuthRequired()) return;
       setConnStatus(false, '未连上电脑');
       wsRetryTimer = setTimeout(connectWS, wsRetryMs);
       wsRetryMs = Math.min(wsRetryMs * 1.5, 5000);
@@ -356,7 +577,10 @@
 
   async function markPicked(id) {
     try {
-      await fetch(`/api/v1/items/${encodeURIComponent(id)}/picked`, { method: 'POST' });
+      await fetch(`/api/v1/items/${encodeURIComponent(id)}/picked`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+      });
     } catch (e) {}
   }
 
@@ -425,8 +649,8 @@
       const id = decodeURIComponent(copyBtn.dataset.copyId);
       const item = state.items.find((x) => x.id === id);
       if (item && item.text) {
-        await copyText(item.text);
-        if (item.direction === 'pc_to_phone' && !item.picked) {
+        const copied = await copyText(item.text);
+        if (copied && item.direction === 'pc_to_phone' && !item.picked) {
           markPicked(item.id);
         }
       }
@@ -442,7 +666,10 @@
     if (delBtn) {
       const id = decodeURIComponent(delBtn.dataset.delId);
       try {
-        await fetch(`/api/v1/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        const resp = await fetch(`/api/v1/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        if (!resp.ok && resp.status !== 404) {
+          throw new Error('HTTP ' + resp.status);
+        }
         state.items = state.items.filter((x) => x.id !== id);
         renderItems();
       } catch (e) {
@@ -485,7 +712,7 @@
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
         showToast('已复制到手机剪贴板');
-        return;
+        return true;
       }
     } catch (e) {}
     const ta = document.createElement('textarea');
@@ -520,6 +747,7 @@
       document.body.removeChild(ta);
     }
     showToast(ok ? '已复制到手机剪贴板' : '浏览器限制自动复制，请长按文字手动复制');
+    return ok;
   }
 
   async function sendTextToPC(text) {
@@ -576,20 +804,121 @@
       return;
     }
     els.sendTextBtn.disabled = true;
+    els.textInput.value = '';
+    els.textInput.style.height = 'auto';
     try {
       await sendTextToPC(text);
-      els.textInput.value = '';
-      els.textInput.style.height = 'auto';
       showToast('已发给电脑');
     } catch (e) {
+      if (!els.textInput.value) {
+        els.textInput.value = text;
+        els.textInput.style.height = 'auto';
+        els.textInput.style.height = Math.min(els.textInput.scrollHeight, 96) + 'px';
+      }
       showToast('发送失败，请检查 USB 连接');
     } finally {
       els.sendTextBtn.disabled = false;
+      tryActivatePendingSW();
     }
   });
 
+  // Compact pure-JS SHA-256 (works on non-HTTPS HTTP USB-Net origins where window.crypto.subtle is unavailable).
+  const SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  function sha256Hex(bytes) {
+    const len = bytes.length;
+    const bitLen = len * 8;
+    const padLen = Math.ceil((len + 9) / 64) * 64;
+    const buf = new Uint8Array(padLen);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(padLen - 8, Math.floor(bitLen / 0x100000000), false);
+    dv.setUint32(padLen - 4, bitLen >>> 0, false);
+
+    let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+    let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+    const w = new Uint32Array(64);
+    for (let off = 0; off < padLen; off += 64) {
+      for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+        const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+        w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+      }
+      let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ ((~e) & g);
+        const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const temp2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + temp1) >>> 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+      }
+      h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+      h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+    }
+    return [h0, h1, h2, h3, h4, h5, h6, h7].map((v) => v.toString(16).padStart(8, '0')).join('');
+  }
+
+  function readBlobBytes(blob) {
+    if (typeof blob.arrayBuffer === 'function') {
+      return blob.arrayBuffer().then((ab) => new Uint8Array(ab));
+    }
+    return new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(new Uint8Array(fr.result));
+      fr.onerror = () => reject(fr.error || new Error('read failed'));
+      fr.readAsArrayBuffer(blob);
+    });
+  }
+
+  async function computeFileFingerprint(file) {
+    try {
+      const sliceSize = 64 * 1024;
+      const parts = [];
+      const pushSlice = async (start, end) => {
+        if (end > start) {
+          parts.push(await readBlobBytes(file.slice(start, end)));
+        }
+      };
+      if (file.size <= sliceSize * 3) {
+        await pushSlice(0, file.size);
+      } else {
+        await pushSlice(0, sliceSize);
+        const midStart = Math.max(sliceSize, Math.floor(file.size / 2) - Math.floor(sliceSize / 2));
+        await pushSlice(midStart, midStart + sliceSize);
+        await pushSlice(file.size - sliceSize, file.size);
+      }
+      const header = new TextEncoder().encode(`${file.size}|${file.lastModified || 0}|${file.type || ''}|`);
+      const totalLen = header.length + parts.reduce((acc, p) => acc + p.length, 0);
+      const joined = new Uint8Array(totalLen);
+      joined.set(header, 0);
+      let pos = header.length;
+      for (const p of parts) {
+        joined.set(p, pos);
+        pos += p.length;
+      }
+      return sha256Hex(joined).slice(0, 24);
+    } catch (_) {
+      return '';
+    }
+  }
+
   function renderUploads() {
-    const tasks = Array.from(state.uploads.values());
+    const prevScroll = els.uploadList.scrollTop;
+    const rank = { uploading: 0, error: 1, queued: 2, completed: 3 };
+    const tasks = Array.from(state.uploads.values()).sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
     els.uploadList.innerHTML = tasks.map((t) => {
       const pct = t.totalBytes > 0 ? Math.min(100, Math.round((t.receivedBytes / t.totalBytes) * 100)) : (t.status === 'completed' ? 100 : 0);
       const speed = t.speedBps > 0 ? `${(t.speedBps / 1048576).toFixed(2)} MB/s` : '--';
@@ -620,6 +949,7 @@
         </div>
       `;
     }).join('');
+    els.uploadList.scrollTop = prevScroll;
   }
 
   function pumpUploadQueue() {
@@ -630,6 +960,7 @@
       startChunkedUpload(next).finally(() => {
         state.activeUploadCount = Math.max(0, state.activeUploadCount - 1);
         pumpUploadQueue();
+        tryActivatePendingSW();
       });
     }
   }
@@ -640,20 +971,21 @@
       const task = state.uploads.get(cancelBtn.dataset.cancel);
       if (task) {
         task.aborted = true;
-        task.controller.abort();
+        if (task.controller) task.controller.abort();
         state.uploadQueue = state.uploadQueue.filter((q) => q.key !== task.key);
         if (task.uploadId) {
           fetch(`/api/v1/uploads/${encodeURIComponent(task.uploadId)}`, { method: 'DELETE' }).catch(() => {});
         }
         state.uploads.delete(task.key);
         renderUploads();
+        tryActivatePendingSW();
       }
       return;
     }
     const retryBtn = ev.target.closest('[data-retry]');
     if (retryBtn) {
       const task = state.uploads.get(retryBtn.dataset.retry);
-      if (task) {
+      if (task && task.status === 'error') {
         task.status = 'queued';
         task.aborted = false;
         state.uploadQueue.push(task);
@@ -665,10 +997,23 @@
 
   let uploadKeySeq = 0;
   function handleSelectedFiles(fileList) {
+    let skippedDup = 0;
     for (const file of fileList) {
+      const dup = Array.from(state.uploads.values()).some((t) =>
+        (t.status === 'queued' || t.status === 'uploading' || t.status === 'error') &&
+        t.file.name === file.name &&
+        t.file.size === file.size &&
+        (t.file.lastModified || 0) === (file.lastModified || 0)
+      );
+      if (dup) {
+        skippedDup++;
+        continue;
+      }
       const key = `u_${++uploadKeySeq}_${Date.now()}`;
       const task = {
         key,
+        attemptId: `att_${uploadKeySeq}_${Math.random().toString(36).slice(2, 10)}_${Date.now()}`,
+        fingerprint: '',
         file,
         uploadId: '',
         totalBytes: file.size,
@@ -680,6 +1025,9 @@
       };
       state.uploads.set(key, task);
       state.uploadQueue.push(task);
+    }
+    if (skippedDup > 0) {
+      showToast('已在传输队列中的文件未重复添加');
     }
     renderUploads();
     pumpUploadQueue();
@@ -702,16 +1050,24 @@
   async function startChunkedUpload(task) {
     task.status = 'uploading';
     task.aborted = false;
-    task.controller = new AbortController();
+    const runController = new AbortController();
+    task.controller = runController;
     renderUploads();
 
     try {
+      if (!task.fingerprint) {
+        task.fingerprint = await computeFileFingerprint(task.file);
+      }
+      if (task.aborted || runController.signal.aborted) return;
+
       const initResp = await fetch('/api/v1/uploads/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: task.controller.signal,
+        signal: runController.signal,
         body: JSON.stringify({
           clientId,
+          attemptId: task.attemptId,
+          fingerprint: task.fingerprint,
           filename: task.file.name,
           size: task.file.size,
           lastModified: task.file.lastModified || 0,
@@ -722,6 +1078,22 @@
       if (!initResp.ok) throw new Error('初始化上传失败');
       const initData = await initResp.json();
       task.uploadId = initData.uploadId;
+
+      if (initData.completedItem && initData.completedItem.id) {
+        if (!state.items.some((x) => x.id === initData.completedItem.id)) {
+          state.items.unshift(initData.completedItem);
+          renderItems();
+        }
+        task.status = 'completed';
+        task.receivedBytes = task.totalBytes;
+        renderUploads();
+        setTimeout(() => {
+          state.uploads.delete(task.key);
+          renderUploads();
+        }, 2500);
+        showToast(`已传完：${task.file.name}`);
+        return;
+      }
 
       const doneSet = new Set(initData.uploadedChunks || []);
       const totalChunks = initData.totalChunks ?? initData.TotalChunks ?? 0;
@@ -746,7 +1118,7 @@
       let bytesSince = 0;
 
       async function worker() {
-        while (cursor < pending.length && !task.aborted) {
+        while (cursor < pending.length && !task.aborted && !runController.signal.aborted) {
           const idx = pending[cursor++];
           const start = idx * chunkSize;
           const end = Math.min(start + chunkSize, task.file.size);
@@ -754,11 +1126,12 @@
 
           let attempt = 0;
           while (true) {
+            if (task.aborted || runController.signal.aborted) return;
             try {
               const resp = await fetch(`/api/v1/uploads/${encodeURIComponent(task.uploadId)}/chunks/${idx}`, {
                 method: 'PUT',
                 body: blob,
-                signal: task.controller.signal,
+                signal: runController.signal,
               });
               if (!resp.ok) throw new Error('HTTP ' + resp.status);
               task.receivedBytes += blob.size;
@@ -772,9 +1145,12 @@
               renderUploads();
               break;
             } catch (err) {
-              if (task.aborted) throw err;
+              if (task.aborted || runController.signal.aborted) throw err;
               attempt++;
-              if (attempt >= 3) throw err;
+              if (attempt >= 3) {
+                runController.abort();
+                throw err;
+              }
               await new Promise((r) => setTimeout(r, attempt * 500));
             }
           }
@@ -782,13 +1158,17 @@
       }
 
       const concurrency = Math.min(3, Math.max(1, pending.length));
-      await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
+      const settled = await Promise.allSettled(Array.from({ length: concurrency }, () => worker()));
       if (task.aborted) return;
+      const firstFail = settled.find((r) => r.status === 'rejected');
+      if (firstFail) {
+        throw firstFail.reason;
+      }
 
       const compResp = await fetch(`/api/v1/uploads/${encodeURIComponent(task.uploadId)}/complete`, {
         method: 'POST',
-        signal: task.controller.signal,
+        headers: { 'Content-Type': 'application/json' },
+        signal: runController.signal,
       });
       if (!compResp.ok) throw new Error('合并校验失败');
       try {
@@ -815,5 +1195,12 @@
     }
   }
 
-  connectWS();
+  checkAuthRequired().then((blocked) => {
+    if (!blocked) {
+      fetchState(false).then((ok) => {
+        if (!ok) scheduleBootFetch();
+      });
+      connectWS();
+    }
+  });
 })();

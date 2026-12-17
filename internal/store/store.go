@@ -30,14 +30,21 @@ const (
 	DirPCToPhone = "pc_to_phone"
 	DirPhoneToPC = "phone_to_pc"
 
-	UploadStatusUploading = "uploading"
-	UploadStatusCompleted = "completed"
-	UploadStatusCancelled = "cancelled"
-	UploadStatusError     = "error"
+	UploadStatusUploading  = "uploading"
+	UploadStatusCompleting = "completing"
+	UploadStatusCompleted  = "completed"
+	UploadStatusPaused     = "paused"
+	UploadStatusCancelled  = "cancelled"
+	UploadStatusError      = "error"
 
-	defaultChunkBytes = 4 * 1024 * 1024
-	maxChunkBytes     = 16 * 1024 * 1024
-	maxItemsKept      = 200
+	defaultChunkBytes    = 4 * 1024 * 1024
+	maxChunkBytes        = 16 * 1024 * 1024
+	maxTotalChunks       = 1 << 20
+	maxItemsKept         = 200
+	idleUploadTTL        = 3 * time.Minute
+	idleReaperInterval   = 30 * time.Second
+	receiptTTL           = 15 * time.Minute
+	maxCompletedReceipts = 64
 )
 
 // Item represents a file, folder, text snippet, or clipboard image in the relay list.
@@ -50,16 +57,18 @@ type Item struct {
 	FileCount int        `json:"fileCount,omitempty"`
 	MimeType  string     `json:"mimeType,omitempty"`
 	Text      string     `json:"text,omitempty"`
-	LocalPath string     `json:"localPath,omitempty"`
-	SHA256    string     `json:"sha256,omitempty"`
-	Picked    bool       `json:"picked"`
-	PickedAt  *time.Time `json:"pickedAt,omitempty"`
-	CreatedAt time.Time  `json:"createdAt"`
+	LocalPath   string     `json:"localPath,omitempty"`
+	ManagedFile bool       `json:"managedFile,omitempty"`
+	SHA256      string     `json:"sha256,omitempty"`
+	Picked      bool       `json:"picked"`
+	PickedAt    *time.Time `json:"pickedAt,omitempty"`
+	CreatedAt   time.Time  `json:"createdAt"`
 }
 
 // PublicCopy strips local filesystem path details before exposing to the mobile API.
 func (i Item) PublicCopy() Item {
 	i.LocalPath = ""
+	i.ManagedFile = false
 	return i
 }
 
@@ -79,6 +88,8 @@ type UploadProgress struct {
 // InitUploadRequest describes a file to upload from phone to PC.
 type InitUploadRequest struct {
 	ClientID     string `json:"clientId"`
+	AttemptID    string `json:"attemptId,omitempty"`
+	Fingerprint  string `json:"fingerprint,omitempty"`
 	Filename     string `json:"filename"`
 	Size         int64  `json:"size"`
 	LastModified int64  `json:"lastModified"`
@@ -93,14 +104,16 @@ type InitUploadResponse struct {
 	ChunkSize      int    `json:"chunkSize"`
 	TotalChunks    int    `json:"totalChunks"`
 	UploadedChunks []int  `json:"uploadedChunks"`
+	CompletedItem  *Item  `json:"completedItem,omitempty"`
 }
 
 // Event is emitted whenever items or upload progress change.
 type Event struct {
-	Type   string          `json:"type"`
-	Item   *Item           `json:"item,omitempty"`
-	ItemID string          `json:"itemId,omitempty"`
-	Upload *UploadProgress `json:"upload,omitempty"`
+	Type    string          `json:"type"`
+	Version uint64          `json:"version,omitempty"`
+	Item    *Item           `json:"item,omitempty"`
+	ItemID  string          `json:"itemId,omitempty"`
+	Upload  *UploadProgress `json:"upload,omitempty"`
 }
 
 type uploadMeta struct {
@@ -116,45 +129,177 @@ type uploadMeta struct {
 
 type activeUpload struct {
 	mu            sync.Mutex
+	cond          *sync.Cond
+	inFlight      int
+	attemptID     string
 	meta          uploadMeta
 	done          []bool
+	chunkBusy     []bool
 	receivedCount int
 	receivedBytes int64
 	partFile      *os.File
 	partPath      string
 	metaPath      string
 	lastUpdate    time.Time
+	lastActivity  time.Time
 	speedBps      float64
 	status        string
+	metaDirty     bool
+}
+
+type completedReceipt struct {
+	item      Item
+	expiresAt time.Time
+}
+
+type uploadKeyLock struct {
+	mu   sync.Mutex
+	refs int
 }
 
 // Store manages transfer items, persistent history, and concurrent resumable uploads.
 type Store struct {
-	mu         sync.RWMutex
-	destMu     sync.Mutex
-	receiveDir string
-	items      []Item
-	uploads    map[string]*activeUpload
-	onEvent    func(Event)
+	mu                sync.RWMutex
+	destMu            sync.Mutex
+	receiveDir        string
+	indexPath         string
+	items             []Item
+	itemsVersion      uint64
+	uploads           map[string]*activeUpload
+	keyLocks          map[string]*uploadKeyLock
+	completedReceipts map[string]completedReceipt
+	onEvent           func(Event)
+
+	idleTTL    time.Duration
+	reaperStop chan struct{}
+	reaperOnce sync.Once
+	reaperWG   sync.WaitGroup
 }
 
-// NewStore creates a Store rooted at receiveDir and loads persisted transfer history.
+// NewStore creates a Store rooted at receiveDir and loads persisted transfer history from receiveDir.
 func NewStore(receiveDir string, onEvent func(Event)) (*Store, error) {
+	return NewStoreWithIndex(receiveDir, "", onEvent)
+}
+
+// NewStoreWithIndex creates a Store whose transfer history is persisted at indexPath (migrating legacy
+// <receiveDir>/.kuaichuan_items.json once if indexPath does not yet exist). If indexPath is empty,
+// history stays inside receiveDir (used by isolated unit tests).
+func NewStoreWithIndex(receiveDir, indexPath string, onEvent func(Event)) (*Store, error) {
 	if err := config.EnsureReceiveDir(receiveDir); err != nil {
 		return nil, err
 	}
+	indexPath = strings.TrimSpace(indexPath)
 	s := &Store{
-		receiveDir: receiveDir,
-		uploads:    make(map[string]*activeUpload),
-		onEvent:    onEvent,
+		receiveDir:        receiveDir,
+		indexPath:         indexPath,
+		uploads:           make(map[string]*activeUpload),
+		keyLocks:          make(map[string]*uploadKeyLock),
+		completedReceipts: make(map[string]completedReceipt),
+		onEvent:           onEvent,
+		idleTTL:           idleUploadTTL,
+		reaperStop:        make(chan struct{}),
 	}
 	s.loadItems()
 	cleanStaleTempFiles(receiveDir, 7*24*time.Hour)
+	s.startIdleReaper(idleReaperInterval)
 	return s, nil
 }
 
-// Close closes any open temporary upload file handles cleanly.
+func (s *Store) startIdleReaper(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	s.reaperWG.Add(1)
+	go func() {
+		defer s.reaperWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-s.reaperStop:
+				return
+			case now := <-ticker.C:
+				s.reapIdleUploads(now)
+			}
+		}
+	}()
+}
+
+func (s *Store) reapIdleUploads(now time.Time) {
+	s.mu.RLock()
+	ttl := s.idleTTL
+	type cand struct {
+		id string
+		au *activeUpload
+	}
+	var cands []cand
+	for id, au := range s.uploads {
+		cands = append(cands, cand{id: id, au: au})
+	}
+	s.mu.RUnlock()
+
+	if ttl <= 0 {
+		return
+	}
+
+	for _, c := range cands {
+		au := c.au
+		au.mu.Lock()
+		if au.status != UploadStatusUploading || au.inFlight > 0 || now.Sub(au.lastActivity) < ttl {
+			au.mu.Unlock()
+			continue
+		}
+		_ = au.saveMetaLocked()
+		if au.partFile != nil {
+			_ = au.partFile.Sync()
+			_ = au.partFile.Close()
+			au.partFile = nil
+		}
+		au.status = UploadStatusPaused
+		prog := au.snapshotLocked()
+		au.mu.Unlock()
+
+		s.mu.Lock()
+		if s.uploads[c.id] == au {
+			delete(s.uploads, c.id)
+		}
+		s.mu.Unlock()
+
+		s.emit(Event{Type: "upload_progress", Upload: &prog})
+	}
+}
+
+func (s *Store) acquireUploadKey(uploadID string) func() {
+	s.mu.Lock()
+	kl := s.keyLocks[uploadID]
+	if kl == nil {
+		kl = &uploadKeyLock{}
+		s.keyLocks[uploadID] = kl
+	}
+	kl.refs++
+	s.mu.Unlock()
+
+	kl.mu.Lock()
+	return func() {
+		kl.mu.Unlock()
+		s.mu.Lock()
+		kl.refs--
+		if kl.refs == 0 && s.keyLocks[uploadID] == kl {
+			delete(s.keyLocks, uploadID)
+		}
+		s.mu.Unlock()
+	}
+}
+
+// Close stops background reapers and closes any open temporary upload file handles cleanly.
 func (s *Store) Close() {
+	s.reaperOnce.Do(func() {
+		if s.reaperStop != nil {
+			close(s.reaperStop)
+		}
+	})
+	s.reaperWG.Wait()
+
 	s.mu.RLock()
 	ups := make([]*activeUpload, 0, len(s.uploads))
 	for _, u := range s.uploads {
@@ -164,6 +309,18 @@ func (s *Store) Close() {
 
 	for _, u := range ups {
 		u.mu.Lock()
+		if u.status == UploadStatusUploading {
+			u.status = UploadStatusError
+		}
+		if u.cond != nil {
+			u.cond.Broadcast()
+		}
+		for u.inFlight > 0 && u.cond != nil {
+			u.cond.Wait()
+		}
+		if u.metaDirty {
+			_ = u.saveMetaLocked()
+		}
 		if u.partFile != nil {
 			_ = u.partFile.Sync()
 			_ = u.partFile.Close()
@@ -187,30 +344,45 @@ func (s *Store) SetReceiveDir(dir string) error {
 	}
 	s.mu.Lock()
 	s.receiveDir = dir
-	s.saveItemsLocked()
+	err := s.saveItemsLocked()
 	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
 	cleanStaleTempFiles(dir, 7*24*time.Hour)
 	return nil
 }
 
 // Items returns a copy of all items ordered newest-first.
 func (s *Store) Items() []Item {
+	items, _ := s.ItemsWithVersion()
+	return items
+}
+
+// ItemsWithVersion returns a consistent snapshot of items and the monotonic itemsVersion counter.
+func (s *Store) ItemsWithVersion() ([]Item, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Item, len(s.items))
 	copy(out, s.items)
-	return out
+	return out, s.itemsVersion
 }
 
 // PublicItems returns items with local disk paths redacted for the phone API.
 func (s *Store) PublicItems() []Item {
+	items, _ := s.PublicItemsWithVersion()
+	return items
+}
+
+// PublicItemsWithVersion returns redacted items paired with the monotonic itemsVersion counter.
+func (s *Store) PublicItemsWithVersion() ([]Item, uint64) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	out := make([]Item, len(s.items))
 	for i, it := range s.items {
 		out[i] = it.PublicCopy()
 	}
-	return out
+	return out, s.itemsVersion
 }
 
 // GetItem looks up an item by ID.
@@ -294,23 +466,33 @@ func (s *Store) AddImageBytes(filename, mimeType string, data []byte, direction 
 	}
 
 	s.destMu.Lock()
-	dest := uniqueDestPath(clipsDir, safe)
-	writeErr := os.WriteFile(dest, data, 0o644)
+	outFile, dest, createErr := createUniqueFileExclusive(clipsDir, safe)
 	s.destMu.Unlock()
+	if createErr != nil {
+		return Item{}, createErr
+	}
+	_, writeErr := outFile.Write(data)
+	closeErr := outFile.Close()
 	if writeErr != nil {
+		_ = os.Remove(dest)
 		return Item{}, writeErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dest)
+		return Item{}, closeErr
 	}
 	sum := sha256.Sum256(data)
 	it := Item{
-		ID:        newID(),
-		Kind:      KindImage,
-		Direction: direction,
-		Name:      filepath.Base(dest),
-		Size:      int64(len(data)),
-		MimeType:  mimeType,
-		LocalPath: dest,
-		SHA256:    hex.EncodeToString(sum[:]),
-		CreatedAt: time.Now(),
+		ID:          newID(),
+		Kind:        KindImage,
+		Direction:   direction,
+		Name:        filepath.Base(dest),
+		Size:        int64(len(data)),
+		MimeType:    mimeType,
+		LocalPath:   dest,
+		ManagedFile: true,
+		SHA256:      hex.EncodeToString(sum[:]),
+		CreatedAt:   time.Now(),
 	}
 	s.prependItem(it)
 	return it, nil
@@ -387,13 +569,14 @@ func (s *Store) DeleteItem(id string, deleteFromDisk bool) bool {
 	}
 	s.items = append(s.items[:idx], s.items[idx+1:]...)
 	recvDir := s.receiveDir
-	s.saveItemsLocked()
+	ver := s.nextVersionLocked()
+	_ = s.saveItemsLocked()
 	s.mu.Unlock()
 
-	if deleteFromDisk && target.LocalPath != "" && isSubPath(recvDir, target.LocalPath) {
+	if deleteFromDisk && target.ManagedFile && target.LocalPath != "" && target.Kind != KindFolder && isRealSubPath(recvDir, target.LocalPath) {
 		_ = os.Remove(target.LocalPath)
 	}
-	s.emit(Event{Type: "item_deleted", ItemID: id})
+	s.emit(Event{Type: "item_deleted", Version: ver, ItemID: id})
 	return true
 }
 
@@ -401,15 +584,17 @@ func (s *Store) DeleteItem(id string, deleteFromDisk bool) bool {
 func (s *Store) ClearItems() {
 	s.mu.Lock()
 	s.items = nil
-	s.saveItemsLocked()
+	ver := s.nextVersionLocked()
+	_ = s.saveItemsLocked()
 	s.mu.Unlock()
-	s.emit(Event{Type: "items_cleared"})
+	s.emit(Event{Type: "items_cleared", Version: ver})
 }
 
 // MarkPicked marks a single item as picked up by the receiving device and emits item_updated.
 func (s *Store) MarkPicked(id string) (Item, bool) {
 	s.mu.Lock()
 	var updated Item
+	var ver uint64
 	found := false
 	for i := range s.items {
 		if s.items[i].ID == id {
@@ -417,7 +602,10 @@ func (s *Store) MarkPicked(id string) (Item, bool) {
 			if !s.items[i].Picked {
 				s.items[i].Picked = true
 				s.items[i].PickedAt = &now
-				s.saveItemsLocked()
+				ver = s.nextVersionLocked()
+				_ = s.saveItemsLocked()
+			} else {
+				ver = s.itemsVersion
 			}
 			updated = s.items[i]
 			found = true
@@ -426,7 +614,7 @@ func (s *Store) MarkPicked(id string) (Item, bool) {
 	}
 	s.mu.Unlock()
 	if found {
-		s.emit(Event{Type: "item_updated", Item: &updated})
+		s.emit(Event{Type: "item_updated", Version: ver, Item: &updated})
 	}
 	return updated, found
 }
@@ -442,6 +630,7 @@ func (s *Store) MarkMultiplePicked(ids []string) {
 	}
 	now := time.Now()
 	var updatedList []Item
+	var ver uint64
 
 	s.mu.Lock()
 	changed := false
@@ -454,13 +643,14 @@ func (s *Store) MarkMultiplePicked(ids []string) {
 		}
 	}
 	if changed {
-		s.saveItemsLocked()
+		ver = s.nextVersionLocked()
+		_ = s.saveItemsLocked()
 	}
 	s.mu.Unlock()
 
 	for i := range updatedList {
 		it := updatedList[i]
-		s.emit(Event{Type: "item_updated", Item: &it})
+		s.emit(Event{Type: "item_updated", Version: ver, Item: &it})
 	}
 }
 
@@ -489,30 +679,76 @@ func (s *Store) InitUpload(req InitUploadRequest) (InitUploadResponse, error) {
 	}
 	totalChunks := 0
 	if req.Size > 0 {
-		totalChunks = int((req.Size + int64(chunkSize) - 1) / int64(chunkSize))
+		chunks64 := (req.Size-1)/int64(chunkSize) + 1
+		if chunks64 <= 0 || chunks64 > maxTotalChunks {
+			return InitUploadResponse{}, errors.New("file exceeds maximum supported chunk count")
+		}
+		totalChunks = int(chunks64)
 	}
 
-	rawKey := fmt.Sprintf("%s|%s|%d|%d|%d", strings.TrimSpace(req.ClientID), safeName, req.Size, req.LastModified, chunkSize)
+	rawKey := fmt.Sprintf("%s|%s|%d|%d|%d|%s", strings.TrimSpace(req.ClientID), safeName, req.Size, req.LastModified, chunkSize, strings.TrimSpace(req.Fingerprint))
 	sum := sha256.Sum256([]byte(rawKey))
 	uploadID := hex.EncodeToString(sum[:])[:24]
 
-	s.mu.Lock()
+	attemptID := strings.TrimSpace(req.AttemptID)
+	if attemptID != "" {
+		now := time.Now()
+		s.mu.Lock()
+		for k, rec := range s.completedReceipts {
+			if now.After(rec.expiresAt) {
+				delete(s.completedReceipts, k)
+			}
+		}
+		if rec, ok := s.completedReceipts[attemptID]; ok {
+			itCopy := rec.item
+			s.mu.Unlock()
+			return InitUploadResponse{
+				UploadID:      uploadID,
+				Filename:      itCopy.Name,
+				ChunkSize:     chunkSize,
+				TotalChunks:   totalChunks,
+				CompletedItem: &itCopy,
+			}, nil
+		}
+		s.mu.Unlock()
+	}
+
+	releaseKey := s.acquireUploadKey(uploadID)
+	defer releaseKey()
+
+	s.mu.RLock()
 	recvDir := s.receiveDir
 	existing := s.uploads[uploadID]
-	s.mu.Unlock()
+	s.mu.RUnlock()
 
 	if existing != nil {
 		existing.mu.Lock()
-		uploaded := collectDone(existing.done)
-		resp := InitUploadResponse{
-			UploadID:       uploadID,
-			Filename:       existing.meta.Filename,
-			ChunkSize:      existing.meta.ChunkSize,
-			TotalChunks:    existing.meta.TotalChunks,
-			UploadedChunks: uploaded,
+		st := existing.status
+		if st == UploadStatusUploading {
+			if attemptID != "" {
+				existing.attemptID = attemptID
+			}
+			existing.lastActivity = time.Now()
+			resp := InitUploadResponse{
+				UploadID:       uploadID,
+				Filename:       existing.meta.Filename,
+				ChunkSize:      existing.meta.ChunkSize,
+				TotalChunks:    existing.meta.TotalChunks,
+				UploadedChunks: collectDone(existing.done),
+			}
+			existing.mu.Unlock()
+			return resp, nil
 		}
 		existing.mu.Unlock()
-		return resp, nil
+		if st == UploadStatusCompleting {
+			return InitUploadResponse{}, errors.New("upload session is currently finalizing")
+		}
+		// Terminal/paused session already closed temp file; clear stale slot safely.
+		s.mu.Lock()
+		if s.uploads[uploadID] == existing {
+			delete(s.uploads, uploadID)
+		}
+		s.mu.Unlock()
 	}
 
 	tmpDir := filepath.Join(recvDir, ".kuaichuan_tmp")
@@ -535,7 +771,7 @@ func (s *Store) InitUpload(req InitUploadRequest) (InitUploadResponse, error) {
 	var receivedBytes int64
 	var receivedCount int
 
-	// Resume from persisted metadata if .part and .json match.
+	// Resume from persisted metadata only for chunks whose byte range actually exists inside .part.
 	if rawMeta, err := os.ReadFile(metaPath); err == nil {
 		var saved uploadMeta
 		if json.Unmarshal(rawMeta, &saved) == nil &&
@@ -543,14 +779,21 @@ func (s *Store) InitUpload(req InitUploadRequest) (InitUploadResponse, error) {
 			saved.ChunkSize == chunkSize &&
 			saved.TotalChunks == totalChunks {
 			if st, statErr := os.Stat(partPath); statErr == nil && st.Size() <= req.Size {
+				partSize := st.Size()
 				for _, idx := range saved.DoneChunks {
-					if idx >= 0 && idx < totalChunks && !done[idx] {
-						done[idx] = true
-						receivedCount++
-						receivedBytes += expectedChunkLen(req.Size, chunkSize, totalChunks, idx)
+					if idx < 0 || idx >= totalChunks || done[idx] {
+						continue
 					}
+					chunkLen := expectedChunkLen(req.Size, chunkSize, totalChunks, idx)
+					chunkEnd := int64(idx)*int64(chunkSize) + chunkLen
+					if chunkEnd > partSize {
+						continue
+					}
+					done[idx] = true
+					receivedCount++
+					receivedBytes += chunkLen
 				}
-				meta.DoneChunks = saved.DoneChunks
+				meta.DoneChunks = collectDone(done)
 			}
 		}
 	}
@@ -560,41 +803,35 @@ func (s *Store) InitUpload(req InitUploadRequest) (InitUploadResponse, error) {
 		return InitUploadResponse{}, err
 	}
 
+	now := time.Now()
 	au := &activeUpload{
+		attemptID:     attemptID,
 		meta:          meta,
 		done:          done,
+		chunkBusy:     make([]bool, totalChunks),
 		receivedCount: receivedCount,
 		receivedBytes: receivedBytes,
 		partFile:      partFile,
 		partPath:      partPath,
 		metaPath:      metaPath,
-		lastUpdate:    time.Now(),
+		lastUpdate:    now,
+		lastActivity:  now,
 		status:        UploadStatusUploading,
 	}
+	au.cond = sync.NewCond(&au.mu)
 	if err := au.saveMetaLocked(); err != nil {
 		_ = partFile.Close()
 		return InitUploadResponse{}, err
 	}
 
+	// Capture response and progress snapshot before publishing au into s.uploads to prevent data races.
+	prog := au.snapshotLocked()
+	uploaded := collectDone(done)
+
 	s.mu.Lock()
-	if raced := s.uploads[uploadID]; raced != nil {
-		s.mu.Unlock()
-		_ = partFile.Close()
-		raced.mu.Lock()
-		resp := InitUploadResponse{
-			UploadID:       uploadID,
-			Filename:       raced.meta.Filename,
-			ChunkSize:      raced.meta.ChunkSize,
-			TotalChunks:    raced.meta.TotalChunks,
-			UploadedChunks: collectDone(raced.done),
-		}
-		raced.mu.Unlock()
-		return resp, nil
-	}
 	s.uploads[uploadID] = au
 	s.mu.Unlock()
 
-	prog := au.snapshotLocked()
 	s.emit(Event{Type: "upload_progress", Upload: &prog})
 
 	return InitUploadResponse{
@@ -602,11 +839,11 @@ func (s *Store) InitUpload(req InitUploadRequest) (InitUploadResponse, error) {
 		Filename:       safeName,
 		ChunkSize:      chunkSize,
 		TotalChunks:    totalChunks,
-		UploadedChunks: collectDone(done),
+		UploadedChunks: uploaded,
 	}, nil
 }
 
-// WriteChunk writes one chunk at its exact offset; safe for concurrent out-of-order calls.
+// WriteChunk writes one chunk at its exact offset; safe for concurrent out-of-order calls and idempotent for completed chunks.
 func (s *Store) WriteChunk(uploadID string, index int, data []byte) (UploadProgress, error) {
 	s.mu.RLock()
 	au := s.uploads[uploadID]
@@ -616,13 +853,27 @@ func (s *Store) WriteChunk(uploadID string, index int, data []byte) (UploadProgr
 	}
 
 	au.mu.Lock()
+	if index < 0 || index >= au.meta.TotalChunks {
+		au.mu.Unlock()
+		return UploadProgress{}, fmt.Errorf("chunk index %d out of range [0, %d)", index, au.meta.TotalChunks)
+	}
+	for au.status == UploadStatusUploading && au.chunkBusy[index] && au.cond != nil {
+		au.cond.Wait()
+	}
 	if au.status != UploadStatusUploading || au.partFile == nil {
 		au.mu.Unlock()
 		return UploadProgress{}, errors.New("upload session is not active")
 	}
-	if index < 0 || index >= au.meta.TotalChunks {
+	if au.done[index] {
+		au.lastActivity = time.Now()
+		if au.metaDirty {
+			if err := au.saveMetaLocked(); err == nil {
+				au.metaDirty = false
+			}
+		}
+		prog := au.snapshotLocked()
 		au.mu.Unlock()
-		return UploadProgress{}, fmt.Errorf("chunk index %d out of range [0, %d)", index, au.meta.TotalChunks)
+		return prog, nil
 	}
 	expected := expectedChunkLen(au.meta.TotalBytes, au.meta.ChunkSize, au.meta.TotalChunks, index)
 	if int64(len(data)) != expected {
@@ -631,14 +882,24 @@ func (s *Store) WriteChunk(uploadID string, index int, data []byte) (UploadProgr
 	}
 	offset := int64(index) * int64(au.meta.ChunkSize)
 	pf := au.partFile
+	au.chunkBusy[index] = true
+	au.inFlight++
+	au.lastActivity = time.Now()
 	au.mu.Unlock()
 
 	// WriteAt is thread-safe on distinct file offsets on Windows and POSIX.
-	if _, err := pf.WriteAt(data, offset); err != nil {
-		return UploadProgress{}, err
-	}
+	_, writeErr := pf.WriteAt(data, offset)
 
 	au.mu.Lock()
+	au.chunkBusy[index] = false
+	au.inFlight--
+	if au.cond != nil {
+		au.cond.Broadcast()
+	}
+	if writeErr != nil {
+		au.mu.Unlock()
+		return UploadProgress{}, writeErr
+	}
 	if au.status != UploadStatusUploading || au.partFile == nil {
 		au.mu.Unlock()
 		return UploadProgress{}, errors.New("upload session is not active")
@@ -650,6 +911,7 @@ func (s *Store) WriteChunk(uploadID string, index int, data []byte) (UploadProgr
 		au.meta.DoneChunks = append(au.meta.DoneChunks, index)
 	}
 	now := time.Now()
+	au.lastActivity = now
 	dt := now.Sub(au.lastUpdate).Seconds()
 	if dt > 0.005 {
 		inst := float64(len(data)) / dt
@@ -660,7 +922,11 @@ func (s *Store) WriteChunk(uploadID string, index int, data []byte) (UploadProgr
 		}
 		au.lastUpdate = now
 	}
-	_ = au.saveMetaLocked()
+	if err := au.saveMetaLocked(); err != nil {
+		au.metaDirty = true
+	} else {
+		au.metaDirty = false
+	}
 	prog := au.snapshotLocked()
 	au.mu.Unlock()
 
@@ -689,48 +955,74 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 		au.mu.Unlock()
 		return Item{}, fmt.Errorf("incomplete upload: %d/%d chunks received", rec, tot)
 	}
-	if au.partFile != nil {
-		if err := au.partFile.Truncate(au.meta.TotalBytes); err != nil {
-			au.mu.Unlock()
-			return Item{}, err
-		}
-		if err := au.partFile.Sync(); err != nil {
-			au.mu.Unlock()
-			return Item{}, err
-		}
-		if err := au.partFile.Close(); err != nil {
-			au.mu.Unlock()
-			return Item{}, err
-		}
-		au.partFile = nil
+	// Irreversibly claim commit ownership so CancelUpload / WriteChunk cannot race with finalization.
+	au.status = UploadStatusCompleting
+	for au.inFlight > 0 && au.cond != nil {
+		au.cond.Wait()
 	}
 
-	failComplete := func(err error) (Item, error) {
+	failComplete := func(err error, locked bool) (Item, error) {
+		if !locked {
+			au.mu.Lock()
+		}
+		if au.partFile != nil {
+			_ = au.partFile.Close()
+			au.partFile = nil
+		}
 		au.status = UploadStatusError
+		prog := au.snapshotLocked()
 		au.mu.Unlock()
+
 		s.mu.Lock()
 		if s.uploads[uploadID] == au {
 			delete(s.uploads, uploadID)
 		}
 		s.mu.Unlock()
+		s.emit(Event{Type: "upload_progress", Upload: &prog})
 		return Item{}, err
 	}
 
-	hashHex, err := hashFileSHA256(au.partPath)
-	if err != nil {
-		return failComplete(err)
+	if au.partFile != nil {
+		fi, statErr := au.partFile.Stat()
+		if statErr != nil {
+			return failComplete(statErr, true)
+		}
+		if fi.Size() < au.meta.TotalBytes {
+			return failComplete(fmt.Errorf("incomplete temporary file: %d/%d bytes on disk", fi.Size(), au.meta.TotalBytes), true)
+		}
+		if fi.Size() > au.meta.TotalBytes {
+			if err := au.partFile.Truncate(au.meta.TotalBytes); err != nil {
+				return failComplete(err, true)
+			}
+		}
+		if err := au.partFile.Sync(); err != nil {
+			return failComplete(err, true)
+		}
+		if err := au.partFile.Close(); err != nil {
+			au.partFile = nil
+			return failComplete(err, true)
+		}
+		au.partFile = nil
 	}
-
-	s.destMu.Lock()
-	dest := uniqueDestPath(recvDir, au.meta.Filename)
-	moveErr := moveFile(au.partPath, dest)
-	s.destMu.Unlock()
-	if moveErr != nil {
-		return failComplete(moveErr)
-	}
-	_ = os.Remove(au.metaPath)
-
+	partPath := au.partPath
+	metaPath := au.metaPath
+	filename := au.meta.Filename
 	mimeType := au.meta.MimeType
+	totalBytes := au.meta.TotalBytes
+	attemptID := au.attemptID
+	au.mu.Unlock()
+
+	hashHex, err := hashFileSHA256(partPath)
+	if err != nil {
+		return failComplete(err, false)
+	}
+
+	dest, moveErr := s.moveToUniqueDest(partPath, recvDir, filename)
+	if moveErr != nil {
+		return failComplete(moveErr, false)
+	}
+	_ = os.Remove(metaPath)
+
 	if mimeType == "" {
 		mimeType = detectFileMime(dest)
 	}
@@ -739,44 +1031,89 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 		kind = KindImage
 	}
 
+	au.mu.Lock()
 	au.status = UploadStatusCompleted
 	prog := au.snapshotLocked()
-	totalBytes := au.meta.TotalBytes
 	au.mu.Unlock()
 
+	it := Item{
+		ID:          newID(),
+		Kind:        kind,
+		Direction:   DirPhoneToPC,
+		Name:        filepath.Base(dest),
+		Size:        totalBytes,
+		MimeType:    mimeType,
+		LocalPath:   dest,
+		ManagedFile: true,
+		SHA256:      hashHex,
+		CreatedAt:   time.Now(),
+	}
+
 	s.mu.Lock()
-	delete(s.uploads, uploadID)
+	if s.uploads[uploadID] == au {
+		delete(s.uploads, uploadID)
+	}
+	if attemptID != "" {
+		s.recordReceiptLocked(attemptID, it)
+	}
 	s.mu.Unlock()
 
-	it := Item{
-		ID:        newID(),
-		Kind:      kind,
-		Direction: DirPhoneToPC,
-		Name:      filepath.Base(dest),
-		Size:      totalBytes,
-		MimeType:  mimeType,
-		LocalPath: dest,
-		SHA256:    hashHex,
-		CreatedAt: time.Now(),
-	}
 	s.emit(Event{Type: "upload_progress", Upload: &prog})
 	s.prependItem(it)
 	return it, nil
 }
 
+func (s *Store) recordReceiptLocked(attemptID string, it Item) {
+	now := time.Now()
+	for k, rec := range s.completedReceipts {
+		if now.After(rec.expiresAt) {
+			delete(s.completedReceipts, k)
+		}
+	}
+	if len(s.completedReceipts) >= maxCompletedReceipts {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, rec := range s.completedReceipts {
+			if oldestKey == "" || rec.expiresAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = rec.expiresAt
+			}
+		}
+		if oldestKey != "" {
+			delete(s.completedReceipts, oldestKey)
+		}
+	}
+	s.completedReceipts[attemptID] = completedReceipt{
+		item:      it,
+		expiresAt: now.Add(receiptTTL),
+	}
+}
+
 // CancelUpload aborts an in-progress upload and removes temporary files.
 func (s *Store) CancelUpload(uploadID string) error {
-	s.mu.Lock()
-	au := s.uploads[uploadID]
-	delete(s.uploads, uploadID)
-	s.mu.Unlock()
+	releaseKey := s.acquireUploadKey(uploadID)
+	defer releaseKey()
 
+	s.mu.RLock()
+	au := s.uploads[uploadID]
+	s.mu.RUnlock()
 	if au == nil {
 		return nil
 	}
 
 	au.mu.Lock()
+	if au.status != UploadStatusUploading {
+		st := au.status
+		au.mu.Unlock()
+		if st == UploadStatusCompleting || st == UploadStatusCompleted {
+			return errors.New("upload already finalizing or completed")
+		}
+		return nil
+	}
 	au.status = UploadStatusCancelled
+	for au.inFlight > 0 && au.cond != nil {
+		au.cond.Wait()
+	}
 	if au.partFile != nil {
 		_ = au.partFile.Close()
 		au.partFile = nil
@@ -785,6 +1122,12 @@ func (s *Store) CancelUpload(uploadID string) error {
 	_ = os.Remove(au.metaPath)
 	prog := au.snapshotLocked()
 	au.mu.Unlock()
+
+	s.mu.Lock()
+	if s.uploads[uploadID] == au {
+		delete(s.uploads, uploadID)
+	}
+	s.mu.Unlock()
 
 	s.emit(Event{Type: "upload_progress", Upload: &prog})
 	return nil
@@ -808,15 +1151,19 @@ func (s *Store) replaceOrPrependLocalPath(it Item) {
 	}
 	s.items = append([]Item{it}, s.items...)
 	if len(s.items) > maxItemsKept {
-		s.items = s.items[:maxItemsKept]
+		for _, evicted := range s.items[maxItemsKept:] {
+			removedIDs = append(removedIDs, evicted.ID)
+		}
+		s.items = append([]Item(nil), s.items[:maxItemsKept]...)
 	}
-	s.saveItemsLocked()
+	ver := s.nextVersionLocked()
+	_ = s.saveItemsLocked()
 	s.mu.Unlock()
 
 	for _, oldID := range removedIDs {
-		s.emit(Event{Type: "item_deleted", ItemID: oldID})
+		s.emit(Event{Type: "item_deleted", Version: ver, ItemID: oldID})
 	}
-	s.emit(Event{Type: "item_added", Item: &it})
+	s.emit(Event{Type: "item_added", Version: ver, Item: &it})
 }
 
 func cleanStaleTempFiles(receiveDir string, maxAge time.Duration) {
@@ -841,14 +1188,28 @@ func cleanStaleTempFiles(receiveDir string, maxAge time.Duration) {
 }
 
 func (s *Store) prependItem(it Item) {
+	var evictedIDs []string
 	s.mu.Lock()
 	s.items = append([]Item{it}, s.items...)
 	if len(s.items) > maxItemsKept {
-		s.items = s.items[:maxItemsKept]
+		for _, evicted := range s.items[maxItemsKept:] {
+			evictedIDs = append(evictedIDs, evicted.ID)
+		}
+		s.items = append([]Item(nil), s.items[:maxItemsKept]...)
 	}
-	s.saveItemsLocked()
+	ver := s.nextVersionLocked()
+	_ = s.saveItemsLocked()
 	s.mu.Unlock()
-	s.emit(Event{Type: "item_added", Item: &it})
+
+	for _, oldID := range evictedIDs {
+		s.emit(Event{Type: "item_deleted", Version: ver, ItemID: oldID})
+	}
+	s.emit(Event{Type: "item_added", Version: ver, Item: &it})
+}
+
+func (s *Store) nextVersionLocked() uint64 {
+	s.itemsVersion++
+	return s.itemsVersion
 }
 
 func (s *Store) emit(evt Event) {
@@ -858,25 +1219,38 @@ func (s *Store) emit(evt Event) {
 }
 
 func (s *Store) indexPathLocked() string {
+	if s.indexPath != "" {
+		return s.indexPath
+	}
 	return filepath.Join(s.receiveDir, ".kuaichuan_items.json")
 }
 
-func (s *Store) saveItemsLocked() {
+func (s *Store) saveItemsLocked() error {
 	data, err := json.MarshalIndent(s.items, "", "  ")
 	if err != nil {
-		return
+		return err
 	}
 	p := s.indexPathLocked()
-	tmp := p + ".tmp"
-	if os.WriteFile(tmp, data, 0o644) == nil {
-		_ = os.Rename(tmp, p)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
 	}
+	return writeFileAtomic(p, data)
 }
 
 func (s *Store) loadItems() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	raw, err := os.ReadFile(s.indexPathLocked())
+	idxPath := s.indexPathLocked()
+	raw, err := os.ReadFile(idxPath)
+	migratedLegacy := false
+	if err != nil && errors.Is(err, os.ErrNotExist) && s.indexPath != "" {
+		legacyPath := filepath.Join(s.receiveDir, ".kuaichuan_items.json")
+		if rawLegacy, legErr := os.ReadFile(legacyPath); legErr == nil {
+			raw = rawLegacy
+			err = nil
+			migratedLegacy = true
+		}
+	}
 	if err != nil {
 		return
 	}
@@ -897,9 +1271,19 @@ func (s *Store) loadItems() {
 		}
 	}
 	s.items = kept
+	if len(s.items) > 0 {
+		s.itemsVersion = 1
+	}
+	if migratedLegacy {
+		_ = s.saveItemsLocked()
+	}
 }
 
 func (au *activeUpload) snapshotLocked() UploadProgress {
+	st := au.status
+	if st == UploadStatusCompleting {
+		st = UploadStatusUploading
+	}
 	return UploadProgress{
 		UploadID:       au.meta.UploadID,
 		Filename:       au.meta.Filename,
@@ -909,7 +1293,7 @@ func (au *activeUpload) snapshotLocked() UploadProgress {
 		TotalChunks:    au.meta.TotalChunks,
 		ReceivedChunks: au.receivedCount,
 		SpeedBps:       au.speedBps,
-		Status:         au.status,
+		Status:         st,
 	}
 }
 
@@ -918,11 +1302,42 @@ func (au *activeUpload) saveMetaLocked() error {
 	if err != nil {
 		return err
 	}
-	tmp := au.metaPath + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+	return writeFileAtomic(au.metaPath, data)
+}
+
+func writeFileAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(targetPath)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, au.metaPath)
+	tmpName := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	backoffs := []time.Duration{0, 15 * time.Millisecond, 30 * time.Millisecond, 60 * time.Millisecond}
+	var renameErr error
+	for _, wait := range backoffs {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		renameErr = os.Rename(tmpName, targetPath)
+		if renameErr == nil {
+			cleanup = false
+			return nil
+		}
+	}
+	return renameErr
 }
 
 func collectDone(done []bool) []int {
@@ -964,41 +1379,71 @@ func SanitizeFilename(name string) string {
 	if cleaned == "" || cleaned == "." || cleaned == ".." {
 		return "unnamed_file"
 	}
-	upperBase := strings.ToUpper(strings.TrimSuffix(cleaned, filepath.Ext(cleaned)))
-	reserved := []string{"CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"}
+	stem := cleaned
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	upperBase := strings.ToUpper(strings.TrimRight(stem, " "))
+	reserved := []string{
+		"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+	}
 	if slices.Contains(reserved, upperBase) {
 		cleaned = "_" + cleaned
 	}
 	return cleaned
 }
 
-func uniqueDestPath(dir, filename string) string {
-	candidate := filepath.Join(dir, filename)
-	if _, err := os.Stat(candidate); errors.Is(err, os.ErrNotExist) {
-		return candidate
-	}
+func createUniqueFileExclusive(dir, filename string) (*os.File, string, error) {
 	ext := filepath.Ext(filename)
 	base := strings.TrimSuffix(filename, ext)
+	tryPath := func(p string) (*os.File, error) {
+		return os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	}
+	first := filepath.Join(dir, filename)
+	if f, err := tryPath(first); err == nil {
+		return f, first, nil
+	} else if !errors.Is(err, os.ErrExist) {
+		return nil, "", err
+	}
 	for i := 1; i < 10000; i++ {
-		next := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, i, ext))
-		if _, err := os.Stat(next); errors.Is(err, os.ErrNotExist) {
-			return next
+		p := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, i, ext))
+		if f, err := tryPath(p); err == nil {
+			return f, p, nil
+		} else if !errors.Is(err, os.ErrExist) {
+			return nil, "", err
 		}
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, time.Now().UnixNano(), ext))
+	last := filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, time.Now().UnixNano(), ext))
+	f, err := tryPath(last)
+	if err != nil {
+		return nil, "", err
+	}
+	return f, last, nil
 }
 
 func measureFolder(dirPath string) (int, int64, error) {
+	realDir, err := resolveRealPath(dirPath)
+	if err != nil {
+		return 0, 0, err
+	}
+	if fi, err := os.Stat(realDir); err != nil {
+		return 0, 0, err
+	} else if !fi.IsDir() {
+		return 0, 0, errors.New("path is not a directory")
+	}
+
 	var count int
 	var total int64
-	err := filepath.WalkDir(dirPath, func(path string, d fs.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(realDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if errors.Is(walkErr, fs.ErrPermission) {
 				return nil
 			}
 			return walkErr
 		}
-		if d.Type()&os.ModeSymlink != 0 {
+		if d.Type()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -1047,33 +1492,84 @@ func hashFileSHA256(path string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
+func (s *Store) moveToUniqueDest(src, dir, filename string) (string, error) {
+	ext := filepath.Ext(filename)
+	base := strings.TrimSuffix(filename, ext)
+	tryCandidate := func(dst string) (bool, error) {
+		err := moveFileNoReplace(src, dst)
+		if err == nil {
+			return true, nil
+		}
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
 	}
+
+	s.destMu.Lock()
+	var crossVolErr error
+	first := filepath.Join(dir, filename)
+	if done, err := tryCandidate(first); done {
+		s.destMu.Unlock()
+		return first, nil
+	} else if err != nil {
+		crossVolErr = err
+	}
+	if crossVolErr == nil {
+		for i := 1; i < 10000; i++ {
+			cand := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", base, i, ext))
+			if done, err := tryCandidate(cand); done {
+				s.destMu.Unlock()
+				return cand, nil
+			} else if err != nil {
+				crossVolErr = err
+				break
+			}
+		}
+	}
+	if crossVolErr == nil {
+		cand := filepath.Join(dir, fmt.Sprintf("%s_%d%s", base, time.Now().UnixNano(), ext))
+		if done, err := tryCandidate(cand); done {
+			s.destMu.Unlock()
+			return cand, nil
+		} else if err != nil {
+			crossVolErr = err
+		}
+	}
+
+	// Cross-volume fallback: reserve a unique destination via O_EXCL while holding destMu, then release destMu during copy.
+	out, dst, createErr := createUniqueFileExclusive(dir, filename)
+	s.destMu.Unlock()
+	if createErr != nil {
+		if crossVolErr != nil {
+			return "", crossVolErr
+		}
+		return "", createErr
+	}
+
 	in, err := os.Open(src)
 	if err != nil {
-		return err
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		_ = in.Close()
-		return err
+		_ = out.Close()
+		_ = os.Remove(dst)
+		return "", err
 	}
 	_, copyErr := io.Copy(out, in)
 	closeIn := in.Close()
 	closeOut := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(dst)
-		return copyErr
+		return "", copyErr
 	}
 	if closeIn != nil {
-		return closeIn
+		_ = os.Remove(dst)
+		return "", closeIn
 	}
 	if closeOut != nil {
-		return closeOut
+		_ = os.Remove(dst)
+		return "", closeOut
 	}
-	return os.Remove(src)
+	_ = os.Remove(src)
+	return dst, nil
 }
 
 func isSubPath(base, target string) bool {
@@ -1087,6 +1583,103 @@ func isSubPath(base, target string) bool {
 		return false
 	}
 	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// resolveRealPath resolves both POSIX/Windows symlinks and Windows directory junctions
+// (which Go 1.23+ marks as os.ModeIrregular so filepath.EvalSymlinks alone does not follow them).
+func resolveRealPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	cur, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	for hop := 0; hop < 32; hop++ {
+		changed := false
+		vol := filepath.VolumeName(cur)
+		rest := strings.TrimPrefix(cur, vol)
+		prefix := vol
+		if strings.HasPrefix(rest, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+			rest = strings.TrimPrefix(rest, string(filepath.Separator))
+		}
+		if rest == "" {
+			return cur, nil
+		}
+		parts := strings.Split(rest, string(filepath.Separator))
+		built := prefix
+		for i, part := range parts {
+			if part == "" {
+				continue
+			}
+			if built == "" || strings.HasSuffix(built, string(filepath.Separator)) {
+				built += part
+			} else {
+				built += string(filepath.Separator) + part
+			}
+			fi, lErr := os.Lstat(built)
+			if lErr != nil {
+				return "", lErr
+			}
+			if fi.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+				target, rErr := os.Readlink(built)
+				if rErr == nil && target != "" {
+					if !filepath.IsAbs(target) {
+						target = filepath.Join(filepath.Dir(built), target)
+					}
+					tail := ""
+					if i+1 < len(parts) {
+						tail = filepath.Join(parts[i+1:]...)
+					}
+					nextPath := target
+					if tail != "" {
+						nextPath = filepath.Join(target, tail)
+					}
+					evalNext, eErr := filepath.EvalSymlinks(nextPath)
+					if eErr != nil {
+						return "", eErr
+					}
+					cur = evalNext
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed {
+			return cur, nil
+		}
+	}
+	return "", errors.New("too many symbolic links or junctions")
+}
+
+func isRealSubPath(base, target string) bool {
+	if !isSubPath(base, target) {
+		return false
+	}
+	absBase, err1 := filepath.Abs(base)
+	absTarget, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	realBase, err := resolveRealPath(absBase)
+	if err != nil {
+		return false
+	}
+	realTargetDir, err := resolveRealPath(filepath.Dir(absTarget))
+	if err != nil {
+		return false
+	}
+	realTarget := filepath.Join(realTargetDir, filepath.Base(absTarget))
+	if !isSubPath(realBase, realTarget) {
+		return false
+	}
+	fi, err := os.Lstat(realTarget)
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&(os.ModeSymlink|os.ModeIrregular) == 0 && !fi.IsDir()
 }
 
 func imageExtForMime(mimeType string) string {

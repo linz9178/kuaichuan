@@ -5,6 +5,7 @@ package hdc
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -14,6 +15,8 @@ import (
 	"syscall"
 	"time"
 )
+
+const cmdPipeWaitDelay = 500 * time.Millisecond
 
 type osRunner struct {
 	mu      sync.Mutex
@@ -36,6 +39,7 @@ func (r *osRunner) Run(ctx context.Context, exe string, args ...string) (string,
 
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.WaitDelay = cmdPipeWaitDelay
 	if isADBExecutable(exe) {
 		cmd.Env = adbEnv()
 	}
@@ -43,13 +47,17 @@ func (r *osRunner) Run(ctx context.Context, exe string, args ...string) (string,
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		// Direct child exited cleanly while a spawned daemon inherited stdio handles; WaitDelay cleanly broke the pipe wait.
+		err = nil
+	}
 	return out.String(), err
 }
 
 // startADBServerDetached launches `adb nodaemon server` directly with nil stdio pipes so Go's exec.Cmd
 // never hangs waiting for a forked daemon to close inherited stdout/stderr handles on Windows.
 func (r *osRunner) startADBServerDetached(ctx context.Context, exe string) (string, error) {
-	if isTCPPortOpen("127.0.0.1:5037") {
+	if probeADBServerProtocol("127.0.0.1:5037") {
 		return "already running", nil
 	}
 
@@ -116,11 +124,15 @@ func (r *osRunner) killADBServer(ctx context.Context, exe string) (string, error
 	killCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	cmd := exec.CommandContext(killCtx, exe, "kill-server")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.WaitDelay = cmdPipeWaitDelay
 	cmd.Env = adbEnv()
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success() {
+		err = nil
+	}
 	cancel()
 
 	r.mu.Lock()
@@ -131,10 +143,14 @@ func (r *osRunner) killADBServer(ctx context.Context, exe string) (string, error
 		_ = proc.Kill()
 	}
 
-	// Wait briefly until port 5037 closes cleanly before restarting.
+	// Wait briefly until port 5037 closes cleanly before restarting, honoring ctx cancellation.
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) && isTCPPortOpen("127.0.0.1:5037") {
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return out.String(), ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return out.String(), err
 }
@@ -164,12 +180,15 @@ func isTCPPortOpen(addr string) bool {
 
 func (r *osRunner) IsProcessRunning(ctx context.Context, processName string) bool {
 	if strings.EqualFold(processName, "adb.exe") || strings.EqualFold(processName, "adb") {
-		return isTCPPortOpen("127.0.0.1:5037")
+		return probeADBServerProtocol("127.0.0.1:5037")
 	}
-	cmd := exec.CommandContext(ctx, "tasklist", "/FI", "IMAGENAME eq "+processName, "/NH")
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, "tasklist", "/FI", "IMAGENAME eq "+processName, "/NH")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.WaitDelay = cmdPipeWaitDelay
 	out, err := cmd.Output()
-	if err != nil {
+	if err != nil && !(errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.Success()) {
 		return false
 	}
 	return strings.Contains(strings.ToLower(string(out)), strings.ToLower(processName))

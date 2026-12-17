@@ -2,17 +2,50 @@ package hdc
 
 import (
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 )
 
 // ADBTarget represents a single device entry parsed from `adb devices -l`.
 type ADBTarget struct {
-	Serial string
-	State  string // "connected", "unauthorized", "offline"
-	Model  string
+	Serial    string
+	State     string // "connected", "unauthorized", "offline"
+	Model     string
+	Transport string // "usb", "tcp", "emulator"
+}
+
+// ClassifyADBSerial classifies an ADB target serial as "usb", "tcp", or "emulator".
+// Native Windows WinUSB drivers frequently omit the `usb:` token in `adb devices -l`,
+// so physical USB is the default unless the serial matches an emulator, loopback host:port, or network target.
+func ClassifyADBSerial(serial string) string {
+	trimmed := strings.TrimSpace(serial)
+	lower := strings.ToLower(trimmed)
+	if lower == "" {
+		return "usb"
+	}
+	if strings.HasPrefix(lower, "emulator-") {
+		return "emulator"
+	}
+	if host, portStr, err := net.SplitHostPort(trimmed); err == nil && portStr != "" {
+		if port, pErr := strconv.Atoi(portStr); pErr == nil && port > 0 && port <= 65535 {
+			h := strings.ToLower(strings.Trim(host, "[]"))
+			if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+				return "emulator"
+			}
+			return "tcp"
+		}
+	}
+	if strings.Contains(lower, "._adb-tls-connect._tcp") || strings.Contains(lower, "._adb._tcp") ||
+		(strings.HasPrefix(lower, "adb-") && strings.Contains(lower, "._tcp")) {
+		return "tcp"
+	}
+	return "usb"
 }
 
 // ParseADBDevices parses stdout of `adb devices -l` (or `adb devices`).
@@ -56,12 +89,50 @@ func ParseADBDevices(out string) []ADBTarget {
 			}
 		}
 		targets = append(targets, ADBTarget{
-			Serial: serial,
-			State:  state,
-			Model:  strings.TrimSpace(model),
+			Serial:    serial,
+			State:     state,
+			Model:     strings.TrimSpace(model),
+			Transport: ClassifyADBSerial(serial),
 		})
 	}
 	return targets
+}
+
+// probeADBServerProtocol verifies that the listener on addr speaks the ADB smart-socket protocol
+// (returning "OKAY" to host:version) instead of mistaking Kuaichuan's own HTTP server for ADB.
+func probeADBServerProtocol(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(250 * time.Millisecond))
+	if _, err := conn.Write([]byte("000Chost:version")); err != nil {
+		return false
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return false
+	}
+	return string(hdr[:]) == "OKAY"
+}
+
+// ParseADBReverseRemoteTarget inspects `adb reverse --list` and returns the local target mapped to remotePort, if any.
+func ParseADBReverseRemoteTarget(out string, remotePort int) (string, bool) {
+	remoteSpec := fmt.Sprintf("tcp:%d", remotePort)
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == remoteSpec {
+				return fields[i+1], true
+			}
+		}
+	}
+	return "", false
 }
 
 // ParseADBReverseLS checks whether `adb -s <serial> reverse --list` contains an active rule for port -> port.

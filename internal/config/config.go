@@ -1,12 +1,19 @@
 package config
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 var saveMu sync.Mutex
@@ -18,6 +25,11 @@ const (
 	DefaultChunkSizeMB = 4
 	CurrentVersion     = 2
 )
+
+// IsReservedPort reports whether port is reserved by system USB daemons (ADB 5037 / HDC 8710).
+func IsReservedPort(port int) bool {
+	return port == 5037 || port == 8710
+}
 
 // Config holds persisted desktop daemon and transfer settings.
 type Config struct {
@@ -31,6 +43,42 @@ type Config struct {
 	AutoSyncPCClipboard bool   `json:"autoSyncPCClipboard"`
 	MinimizeToTray      bool   `json:"minimizeToTray"`
 	NotifyOnReceive     bool   `json:"notifyOnReceive"`
+	AllowWirelessDebug  bool   `json:"allowWirelessDebug"`
+	AuthSecret          string `json:"authSecret,omitempty"`
+}
+
+// GenerateAuthSecret creates a cryptographically random 256-bit hex secret for USB-Net session auth.
+func GenerateAuthSecret() string {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		// Fallback should never happen on supported OSes, keep non-empty deterministic-free value.
+		sum := sha256.Sum256([]byte("kuaichuan-fallback-secret"))
+		return hex.EncodeToString(sum[:])
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// DerivePairCode computes a stable 6-digit numeric pairing code from secret.
+func DerivePairCode(secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("kuaichuan-pair-code-v1"))
+	sum := mac.Sum(nil)
+	n := binary.BigEndian.Uint32(sum[:4]) % 1_000_000
+	return fmt.Sprintf("%06d", n)
+}
+
+// DeriveQRToken computes a 128-bit URL-safe hex token embedded in non-loopback QR URLs.
+func DeriveQRToken(secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("kuaichuan-qr-token-v1"))
+	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+// DeriveSessionCookie computes the signed HttpOnly cookie value for authorized USB-Net browsers.
+func DeriveSessionCookie(secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte("kuaichuan-session-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 // Default returns a Config populated with safe zero-config defaults.
@@ -44,6 +92,7 @@ func Default() Config {
 		AutoSyncPCClipboard: false,
 		MinimizeToTray:      true,
 		NotifyOnReceive:     true,
+		AuthSecret:          GenerateAuthSecret(),
 	}
 }
 
@@ -70,7 +119,7 @@ func (c Config) Normalize() Config {
 	if c.Version < CurrentVersion {
 		c.Version = CurrentVersion
 	}
-	if c.Port != AutoPort && (c.Port < 1024 || c.Port > 65535) {
+	if c.Port != AutoPort && (c.Port < 1024 || c.Port > 65535 || IsReservedPort(c.Port)) {
 		c.Port = AutoPort
 	}
 	c.ReceiveDir = strings.TrimSpace(c.ReceiveDir)
@@ -81,6 +130,10 @@ func (c Config) Normalize() Config {
 	c.ADBPath = strings.TrimSpace(c.ADBPath)
 	if c.ChunkSizeMB < 1 || c.ChunkSizeMB > 16 {
 		c.ChunkSizeMB = DefaultChunkSizeMB
+	}
+	c.AuthSecret = strings.TrimSpace(c.AuthSecret)
+	if c.AuthSecret == "" {
+		c.AuthSecret = GenerateAuthSecret()
 	}
 	return c
 }
@@ -124,11 +177,37 @@ func Save(path string, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := tmpFile.Write(append(data, '\n')); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	backoffs := []time.Duration{0, 15 * time.Millisecond, 30 * time.Millisecond, 60 * time.Millisecond}
+	var renameErr error
+	for _, wait := range backoffs {
+		if wait > 0 {
+			time.Sleep(wait)
+		}
+		renameErr = os.Rename(tmp, path)
+		if renameErr == nil {
+			cleanup = false
+			return nil
+		}
+	}
+	return renameErr
 }
 
 // EnsureReceiveDir ensures ReceiveDir and its internal subdirectories exist.
