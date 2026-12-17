@@ -306,3 +306,66 @@ func TestDeduplicateLocalPathAndCleanStaleTemp(t *testing.T) {
 		t.Fatalf("unexpected refreshed item: %+v", items[0])
 	}
 }
+
+func TestUploadEdgeCasesImageExtAndSubPathSafety(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// 1. 0-byte upload succeeds and double CompleteUpload is safely rejected.
+	initEmpty, err := st.InitUpload(InitUploadRequest{
+		ClientID:  "phone-empty",
+		Filename:  "empty.txt",
+		Size:      0,
+		ChunkSize: 1024,
+	})
+	if err != nil || initEmpty.TotalChunks != 0 {
+		t.Fatalf("expected 0-chunk init for empty file, got %+v err=%v", initEmpty, err)
+	}
+	if _, err := st.CompleteUpload(initEmpty.UploadID); err != nil {
+		t.Fatalf("empty file CompleteUpload failed: %v", err)
+	}
+	if _, err := st.CompleteUpload(initEmpty.UploadID); err == nil {
+		t.Fatalf("expected second CompleteUpload to fail cleanly")
+	}
+
+	// 2. Cancelled upload rejects subsequent WriteChunk and leaves no .json/.part artifacts.
+	initCancel, err := st.InitUpload(InitUploadRequest{
+		ClientID:  "phone-cancel",
+		Filename:  "cancel.bin",
+		Size:      2048,
+		ChunkSize: 1024,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CancelUpload(initCancel.UploadID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.WriteChunk(initCancel.UploadID, 0, make([]byte, 1024)); err == nil {
+		t.Fatalf("expected WriteChunk after CancelUpload to fail")
+	}
+	if _, err := os.Stat(filepath.Join(recvDir, ".kuaichuan_tmp", initCancel.UploadID+".json")); !os.IsNotExist(err) {
+		t.Fatalf("cancelled upload metadata should not exist")
+	}
+
+	// 3. JPEG clipboard/image bytes always get .jpg extension (never Windows .jfif).
+	imgItem, err := st.AddImageBytes("photo", "image/jpeg", []byte{0xFF, 0xD8, 0xFF, 0xD9}, DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Ext(imgItem.Name) != ".jpg" {
+		t.Fatalf("expected .jpg extension for image/jpeg, got %q", imgItem.Name)
+	}
+
+	// 4. isSubPath must reject base == target so receiveDir itself can never be deleted.
+	if isSubPath(recvDir, recvDir) {
+		t.Fatalf("isSubPath(base, base) must be false")
+	}
+	if !isSubPath(recvDir, filepath.Join(recvDir, "clips", "a.png")) {
+		t.Fatalf("expected nested clip file to be a sub-path")
+	}
+}

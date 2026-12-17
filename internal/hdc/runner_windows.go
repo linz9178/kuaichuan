@@ -77,6 +77,17 @@ func (r *osRunner) startADBServerDetached(ctx context.Context, exe string) (stri
 		r.mu.Unlock()
 	}()
 
+	cleanupSpawned := func() {
+		r.mu.Lock()
+		if r.adbProc == proc {
+			r.adbProc = nil
+		}
+		r.mu.Unlock()
+		if proc != nil {
+			_ = proc.Kill()
+		}
+	}
+
 	// Wait until adb server opens TCP 127.0.0.1:5037.
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
@@ -84,6 +95,7 @@ func (r *osRunner) startADBServerDetached(ctx context.Context, exe string) (stri
 			// adb v37 libusb on Windows executes its initial in-house USB bus scan ~2s after server start.
 			select {
 			case <-ctx.Done():
+				cleanupSpawned()
 				return "", ctx.Err()
 			case <-time.After(2200 * time.Millisecond):
 			}
@@ -91,10 +103,12 @@ func (r *osRunner) startADBServerDetached(ctx context.Context, exe string) (stri
 		}
 		select {
 		case <-ctx.Done():
+			cleanupSpawned()
 			return "", ctx.Err()
 		case <-time.After(120 * time.Millisecond):
 		}
 	}
+	cleanupSpawned()
 	return "", context.DeadlineExceeded
 }
 

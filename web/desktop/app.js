@@ -181,20 +181,26 @@
     }
   }
 
+  function renderGuideEndpointTabs(usb) {
+    if (!els.guideQrTabs) return;
+    const endpoints = Array.isArray(usb && usb.phoneUrls) ? usb.phoneUrls : [];
+    if (endpoints.length > 1) {
+      els.guideQrTabs.hidden = false;
+      const curr = (els.guideQrUrl && els.guideQrUrl.textContent) || (usb && usb.phoneUrl) || '';
+      const hasCurr = endpoints.some((ep) => ep.url === curr);
+      const activeUrl = hasCurr ? curr : endpoints[0].url;
+      els.guideQrTabs.innerHTML = endpoints.map((ep) => `
+        <button class="guide-qr-pill ${ep.url === activeUrl ? 'active' : ''}" data-qr-url="${escapeHtml(ep.url)}" type="button">${escapeHtml(ep.label)}</button>
+      `).join('');
+    } else {
+      els.guideQrTabs.hidden = true;
+      els.guideQrTabs.innerHTML = '';
+    }
+  }
+
   function openGuideModal() {
     const usb = state.usb || {};
-    const endpoints = Array.isArray(usb.phoneUrls) ? usb.phoneUrls : [];
-    if (els.guideQrTabs) {
-      if (endpoints.length > 1) {
-        els.guideQrTabs.hidden = false;
-        els.guideQrTabs.innerHTML = endpoints.map((ep, idx) => `
-          <button class="guide-qr-pill ${idx === 0 ? 'active' : ''}" data-qr-url="${escapeHtml(ep.url)}" type="button">${escapeHtml(ep.label)}</button>
-        `).join('');
-      } else {
-        els.guideQrTabs.hidden = true;
-        els.guideQrTabs.innerHTML = '';
-      }
-    }
+    renderGuideEndpointTabs(usb);
     if (els.guideOpenPhoneBtn) {
       els.guideOpenPhoneBtn.hidden = !usb.canAutoOpen;
     }
@@ -249,8 +255,11 @@
       els.phoneUrlText.textContent = usb.phoneUrl.replace(/^https?:\/\//, '');
       if (els.guideUrl) els.guideUrl.textContent = usb.phoneUrl;
       if (els.guideQrUrl) els.guideQrUrl.textContent = usb.phoneUrl;
-      if (!els.guideModal.hidden && prevUrl !== usb.phoneUrl) {
-        updateGuideQR(usb.phoneUrl);
+      if (!els.guideModal.hidden) {
+        renderGuideEndpointTabs(usb);
+        if (prevUrl !== usb.phoneUrl) {
+          updateGuideQR(usb.phoneUrl);
+        }
       }
     }
 
@@ -360,7 +369,7 @@
 
       let metaExtra = formatSize(it.size);
       if (it.kind === 'folder') metaExtra = `${it.fileCount || 0} 个文件 · ${formatSize(it.size)} · 流式 ZIP`;
-      else if (it.kind === 'text') metaExtra = `${it.size} 字符`;
+      else if (it.kind === 'text') metaExtra = `${Array.from(String(it.text || '')).length} 字符`;
 
       const textHtml = it.kind === 'text'
         ? `<div class="item-text-box">${escapeHtml(it.text)}</div>`
@@ -430,12 +439,16 @@
     }
   }
 
+  let initialLoaded = false;
   async function loadInitial() {
-    if (!api()) return;
+    if (initialLoaded || !api()) return;
+    initialLoaded = true;
     const snap = await api().GetState();
     if (snap.serverError) {
       els.serverErrorBanner.hidden = false;
-      els.serverErrorBanner.textContent = `本地端口启动失败：${snap.serverError}（可在设置中更换端口并重启）`;
+      els.serverErrorBanner.textContent = snap.serverError;
+    } else {
+      els.serverErrorBanner.hidden = true;
     }
     if (snap.version && els.appVersionTag) {
       els.appVersionTag.textContent = 'v' + snap.version;
@@ -450,14 +463,16 @@
   }
 
   function setupFileDrop() {
+    if (!setupFileDrop._dragEnterBound) {
+      setupFileDrop._dragEnterBound = true;
+      // Always block default dragenter for external files so WebView2 never navigates or opens its Download popup.
+      window.addEventListener('dragenter', (ev) => {
+        if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files')) {
+          ev.preventDefault();
+        }
+      });
+    }
     if (setupFileDrop._bound) return;
-
-    // Always block default dragenter for external files so WebView2 never navigates or opens its Download popup.
-    window.addEventListener('dragenter', (ev) => {
-      if (ev.dataTransfer && Array.from(ev.dataTransfer.types || []).includes('Files')) {
-        ev.preventDefault();
-      }
-    });
 
     if (window.runtime && typeof window.runtime.OnFileDrop === 'function') {
       setupFileDrop._bound = true;
@@ -604,14 +619,19 @@
   els.autoClipSwitch.addEventListener('change', async () => {
     if (!api() || !state.config) return;
     const next = els.autoClipSwitch.checked;
-    const updated = await api().UpdatePreferences(
-      state.config.autoCopyFromPhone,
-      next,
-      state.config.minimizeToTray,
-      state.config.notifyOnReceive
-    );
-    applyConfig(updated, null);
-    showToast(next ? '已开启：自动接管电脑 Ctrl+C' : '已关闭自动接管复制');
+    try {
+      const updated = await api().UpdatePreferences(
+        state.config.autoCopyFromPhone,
+        next,
+        state.config.minimizeToTray,
+        state.config.notifyOnReceive
+      );
+      applyConfig(updated, null);
+      showToast(next ? '已开启：自动接管电脑 Ctrl+C' : '已关闭自动接管复制');
+    } catch (e) {
+      els.autoClipSwitch.checked = !next;
+      showToast('更新通用剪贴板失败：' + e);
+    }
   });
 
   els.miniModeBtn.addEventListener('click', async () => {
@@ -641,14 +661,22 @@
 
   els.pickFilesBtn.addEventListener('click', async () => {
     if (!api()) return;
-    const items = await api().PickFiles();
-    if (items && items.length) showToast(`已放入中转站（${items.length} 个文件）`);
+    try {
+      const items = await api().PickFiles();
+      if (items && items.length) showToast(`已放入中转站（${items.length} 个文件）`);
+    } catch (e) {
+      showToast('选择文件失败：' + e);
+    }
   });
 
   els.pickFolderBtn.addEventListener('click', async () => {
     if (!api()) return;
-    const item = await api().PickFolder();
-    if (item) showToast(`已放入文件夹：${item.name}`);
+    try {
+      const item = await api().PickFolder();
+      if (item) showToast(`已放入文件夹：${item.name}`);
+    } catch (e) {
+      showToast('选择文件夹失败：' + e);
+    }
   });
 
   els.pasteClipBtn.addEventListener('click', async () => {
@@ -661,17 +689,27 @@
     }
   });
 
+  let sendingText = false;
   async function sendTextNow() {
-    if (!api()) return;
+    if (!api() || sendingText) return;
     const text = els.textBox.value;
     if (!text.trim()) {
       showToast('请输入要发送的文字');
       return;
     }
-    await api().SendText(text);
-    els.textBox.value = '';
-    els.textBox.style.height = 'auto';
-    showToast('已发入中转篮子');
+    sendingText = true;
+    els.sendTextBtn.disabled = true;
+    try {
+      await api().SendText(text);
+      els.textBox.value = '';
+      els.textBox.style.height = 'auto';
+      showToast('已发入中转篮子');
+    } catch (e) {
+      showToast('发送失败：' + e);
+    } finally {
+      sendingText = false;
+      els.sendTextBtn.disabled = false;
+    }
   }
 
   els.sendTextBtn.addEventListener('click', sendTextNow);
@@ -688,6 +726,10 @@
 
   document.addEventListener('paste', async (ev) => {
     if (!api()) return;
+    // Never hijack Ctrl+V into the transfer basket while Settings, Guide, or Preview modals are open.
+    if (!els.settingsModal.hidden || !els.guideModal.hidden || !els.previewModal.hidden) {
+      return;
+    }
     const isTypingInput = ev.target && (ev.target.tagName === 'TEXTAREA' || ev.target.tagName === 'INPUT');
     const items = (ev.clipboardData && ev.clipboardData.items) ? Array.from(ev.clipboardData.items) : [];
     const hasImage = items.some((it) => it.type && it.type.startsWith('image/'));
@@ -700,8 +742,12 @@
         ev.preventDefault();
         const reader = new FileReader();
         reader.onload = async () => {
-          await api().SendClipboardImage('clipboard.png', blob.type, String(reader.result));
-          showToast('已粘贴截图并放入中转篮子');
+          try {
+            await api().SendClipboardImage('clipboard.png', blob.type, String(reader.result));
+            showToast('已粘贴截图并放入中转篮子');
+          } catch (e) {
+            showToast('粘贴截图失败：' + e);
+          }
         };
         reader.readAsDataURL(blob);
         return;
@@ -783,7 +829,11 @@
     const delBtn = ev.target.closest('[data-del-id]');
     if (delBtn) {
       const id = decodeURIComponent(delBtn.dataset.delId);
-      await api().DeleteItem(id, false);
+      try {
+        await api().DeleteItem(id, false);
+      } catch (e) {
+        showToast('移除失败：' + e);
+      }
       return;
     }
     const img = ev.target.closest('[data-preview]');
@@ -818,13 +868,17 @@
 
   els.chooseRecvBtn.addEventListener('click', async () => {
     if (!api()) return;
-    const dir = await api().ChooseReceiveDir();
-    if (dir) {
-      els.cfgRecvDir.value = dir;
-      els.openDirBtn.title = '打开接收目录：' + dir;
-      if (state.config) state.config.receiveDir = dir;
-      els.serverErrorBanner.hidden = true;
-      showToast('接收目录已更新');
+    try {
+      const dir = await api().ChooseReceiveDir();
+      if (dir) {
+        els.cfgRecvDir.value = dir;
+        els.openDirBtn.title = '打开接收目录：' + dir;
+        if (state.config) state.config.receiveDir = dir;
+        els.serverErrorBanner.hidden = true;
+        showToast('接收目录已更新');
+      }
+    } catch (e) {
+      showToast('更改接收目录失败：' + e);
     }
   });
 
@@ -892,7 +946,18 @@
   els.saveSettingsBtn.addEventListener('click', async () => {
     if (!api()) return;
     const rawPort = els.cfgPort.value.trim();
-    const port = rawPort === '' ? 0 : (parseInt(rawPort, 10) || 0);
+    let port = 0;
+    if (rawPort !== '') {
+      if (!/^\d+$/.test(rawPort)) {
+        showToast('端口请留空（自动），或填写 1024–65535 之间的数字');
+        return;
+      }
+      port = parseInt(rawPort, 10);
+      if (port !== 0 && (port < 1024 || port > 65535)) {
+        showToast('端口范围需在 1024–65535 之间（填 0 或留空为自动）');
+        return;
+      }
+    }
     const hdcPath = els.cfgHdcPath.value.trim();
     const adbPath = els.cfgAdbPath ? els.cfgAdbPath.value.trim() : '';
     try {

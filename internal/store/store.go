@@ -131,6 +131,7 @@ type activeUpload struct {
 // Store manages transfer items, persistent history, and concurrent resumable uploads.
 type Store struct {
 	mu         sync.RWMutex
+	destMu     sync.Mutex
 	receiveDir string
 	items      []Item
 	uploads    map[string]*activeUpload
@@ -277,13 +278,7 @@ func (s *Store) AddImageBytes(filename, mimeType string, data []byte, direction 
 	if mimeType == "" {
 		mimeType = http.DetectContentType(data)
 	}
-	ext := ".png"
-	if exts, err := mime.ExtensionsByType(mimeType); err == nil && len(exts) > 0 {
-		ext = exts[0]
-		if ext == ".jpe" {
-			ext = ".jpg"
-		}
-	}
+	ext := imageExtForMime(mimeType)
 	safe := SanitizeFilename(filename)
 	if safe == "unnamed_file" {
 		safe = "clip_" + time.Now().Format("20060102_150405") + ext
@@ -298,9 +293,12 @@ func (s *Store) AddImageBytes(filename, mimeType string, data []byte, direction 
 		return Item{}, err
 	}
 
+	s.destMu.Lock()
 	dest := uniqueDestPath(clipsDir, safe)
-	if err := os.WriteFile(dest, data, 0o644); err != nil {
-		return Item{}, err
+	writeErr := os.WriteFile(dest, data, 0o644)
+	s.destMu.Unlock()
+	if writeErr != nil {
+		return Item{}, writeErr
 	}
 	sum := sha256.Sum256(data)
 	it := Item{
@@ -641,6 +639,10 @@ func (s *Store) WriteChunk(uploadID string, index int, data []byte) (UploadProgr
 	}
 
 	au.mu.Lock()
+	if au.status != UploadStatusUploading || au.partFile == nil {
+		au.mu.Unlock()
+		return UploadProgress{}, errors.New("upload session is not active")
+	}
 	if !au.done[index] {
 		au.done[index] = true
 		au.receivedCount++
@@ -677,6 +679,10 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 	}
 
 	au.mu.Lock()
+	if au.status != UploadStatusUploading {
+		au.mu.Unlock()
+		return Item{}, errors.New("upload session is not active")
+	}
 	if au.receivedCount != au.meta.TotalChunks {
 		rec := au.receivedCount
 		tot := au.meta.TotalChunks
@@ -699,16 +705,28 @@ func (s *Store) CompleteUpload(uploadID string) (Item, error) {
 		au.partFile = nil
 	}
 
-	hashHex, err := hashFileSHA256(au.partPath)
-	if err != nil {
+	failComplete := func(err error) (Item, error) {
+		au.status = UploadStatusError
 		au.mu.Unlock()
+		s.mu.Lock()
+		if s.uploads[uploadID] == au {
+			delete(s.uploads, uploadID)
+		}
+		s.mu.Unlock()
 		return Item{}, err
 	}
 
+	hashHex, err := hashFileSHA256(au.partPath)
+	if err != nil {
+		return failComplete(err)
+	}
+
+	s.destMu.Lock()
 	dest := uniqueDestPath(recvDir, au.meta.Filename)
-	if err := moveFile(au.partPath, dest); err != nil {
-		au.mu.Unlock()
-		return Item{}, err
+	moveErr := moveFile(au.partPath, dest)
+	s.destMu.Unlock()
+	if moveErr != nil {
+		return failComplete(moveErr)
 	}
 	_ = os.Remove(au.metaPath)
 
@@ -1068,7 +1086,36 @@ func isSubPath(base, target string) bool {
 	if err != nil {
 		return false
 	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func imageExtForMime(mimeType string) string {
+	mediaType := strings.ToLower(strings.TrimSpace(strings.Split(mimeType, ";")[0]))
+	switch mediaType {
+	case "image/png":
+		return ".png"
+	case "image/jpeg", "image/jpg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/gif":
+		return ".gif"
+	case "image/bmp":
+		return ".bmp"
+	case "image/svg+xml":
+		return ".svg"
+	case "image/heic":
+		return ".heic"
+	case "image/heif":
+		return ".heif"
+	}
+	if exts, err := mime.ExtensionsByType(mediaType); err == nil && len(exts) > 0 {
+		if exts[0] == ".jpe" || exts[0] == ".jfif" {
+			return ".jpg"
+		}
+		return exts[0]
+	}
+	return ".png"
 }
 
 func summarizeText(text string) string {

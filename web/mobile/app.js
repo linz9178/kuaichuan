@@ -144,7 +144,7 @@
     }).catch(() => {});
   }
 
-  async function fetchState() {
+  async function fetchState(manual) {
     try {
       const resp = await fetch('/api/v1/state', { cache: 'no-store' });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -157,7 +157,10 @@
         els.deviceInfo.textContent = data.usb.osVersion;
       }
       renderItems();
-    } catch (e) {}
+      if (manual) showToast('已刷新');
+    } catch (e) {
+      if (manual) showToast('刷新失败，请检查 USB 连接');
+    }
   }
 
   function setConnStatus(ok, label) {
@@ -170,10 +173,17 @@
 
   let wsRetryMs = 1000;
   let wsRetryTimer = null;
-  function connectWS() {
+  function connectWS(force) {
     clearTimeout(wsRetryTimer);
-    if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
-      return;
+    if (state.ws) {
+      if (!force && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      const old = state.ws;
+      state.ws = null;
+      old.onclose = null;
+      old.onerror = null;
+      try { old.close(); } catch (_) {}
     }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`);
@@ -182,7 +192,7 @@
     ws.onopen = () => {
       wsRetryMs = 1000;
       setConnStatus(true, 'USB 直连');
-      fetchState();
+      fetchState(false);
       if (swReg) {
         swReg.update().catch(() => {});
       }
@@ -230,17 +240,17 @@
     els.reconnectNowBtn.addEventListener('click', () => {
       wsRetryMs = 1000;
       setConnStatus(false, '重连中');
-      connectWS();
-      fetchState();
+      connectWS(true);
+      fetchState(false);
     });
   }
 
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
-        connectWS();
+        connectWS(false);
       } else {
-        fetchState();
+        fetchState(false);
       }
     }
   });
@@ -299,7 +309,7 @@
 
       let metaExtra = formatSize(it.size);
       if (it.kind === 'folder') metaExtra = `${it.fileCount || 0} 个文件 · ${formatSize(it.size)}`;
-      else if (it.kind === 'text') metaExtra = `${it.size} 字符`;
+      else if (it.kind === 'text') metaExtra = `${Array.from(String(it.text || '')).length} 字符`;
 
       const bodyHtml = it.kind === 'text' ? `<div class="item-text-box">${escapeHtml(it.text)}</div>` : '';
       const firstURL = it.kind === 'text' ? extractFirstURL(it.text) : '';
@@ -355,12 +365,32 @@
     if (!resp.ok) throw new Error('加载图片失败');
     const rawBlob = await resp.blob();
     if (rawBlob.type === 'image/png') return rawBlob;
-    const bmp = await createImageBitmap(rawBlob);
     const canvas = document.createElement('canvas');
-    canvas.width = bmp.width;
-    canvas.height = bmp.height;
-    const ctx = canvas.getContext('2d');
-    ctx.drawImage(bmp, 0, 0);
+    if (typeof createImageBitmap === 'function') {
+      const bmp = await createImageBitmap(rawBlob);
+      try {
+        canvas.width = bmp.width;
+        canvas.height = bmp.height;
+        canvas.getContext('2d').drawImage(bmp, 0, 0);
+      } finally {
+        if (typeof bmp.close === 'function') bmp.close();
+      }
+    } else {
+      const objUrl = URL.createObjectURL(rawBlob);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(new Error('图片解码失败'));
+          el.src = objUrl;
+        });
+        canvas.width = img.naturalWidth || img.width;
+        canvas.height = img.naturalHeight || img.height;
+        canvas.getContext('2d').drawImage(img, 0, 0);
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    }
     return await new Promise((resolve, reject) => {
       canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 转换失败'))), 'image/png');
     });
@@ -423,21 +453,31 @@
     const img = ev.target.closest('[data-preview]');
     if (img) {
       const id = decodeURIComponent(img.dataset.preview);
+      const item = state.items.find((x) => x.id === id);
       els.lightbox.dataset.itemId = id;
       els.lightboxImg.src = `/api/v1/items/${encodeURIComponent(id)}/preview`;
       els.lightboxDownload.href = `/api/v1/items/${encodeURIComponent(id)}/download`;
+      els.lightboxDownload.download = (item && item.name) || 'image';
       els.lightbox.hidden = false;
     }
   });
+
+  function closeLightbox() {
+    els.lightbox.hidden = true;
+    els.lightboxImg.src = '';
+  }
 
   els.lightboxCopy.addEventListener('click', async () => {
     const id = els.lightbox.dataset.itemId;
     if (id) await copyImageById(id);
   });
 
-  els.lightboxClose.addEventListener('click', () => {
-    els.lightbox.hidden = true;
-    els.lightboxImg.src = '';
+  els.lightboxClose.addEventListener('click', closeLightbox);
+  els.lightbox.addEventListener('click', (ev) => {
+    if (ev.target === els.lightbox) closeLightbox();
+  });
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !els.lightbox.hidden) closeLightbox();
   });
 
   async function copyText(text) {
@@ -450,17 +490,36 @@
     } catch (e) {}
     const ta = document.createElement('textarea');
     ta.value = text;
-    ta.setAttribute('readonly', '');
     ta.style.position = 'fixed';
     ta.style.top = '0';
-    ta.style.left = '-9999px';
+    ta.style.left = '0';
+    ta.style.opacity = '0';
+    ta.style.fontSize = '16px';
     document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    ta.setSelectionRange(0, text.length);
-    document.execCommand('copy');
-    document.body.removeChild(ta);
-    showToast('已复制到手机剪贴板');
+    let ok = false;
+    try {
+      if (isIOS) {
+        ta.contentEditable = 'true';
+        ta.readOnly = true;
+        const range = document.createRange();
+        range.selectNodeContents(ta);
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(range);
+        ta.setSelectionRange(0, text.length);
+      } else {
+        ta.setAttribute('readonly', '');
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+      }
+      ok = document.execCommand('copy');
+    } catch (_) {
+      ok = false;
+    } finally {
+      document.body.removeChild(ta);
+    }
+    showToast(ok ? '已复制到手机剪贴板' : '浏览器限制自动复制，请长按文字手动复制');
   }
 
   async function sendTextToPC(text) {
@@ -470,6 +529,13 @@
       body: JSON.stringify({ text }),
     });
     if (!resp.ok) throw new Error('发送失败');
+    try {
+      const created = await resp.json();
+      if (created && created.id && !state.items.some((x) => x.id === created.id)) {
+        state.items.unshift(created);
+        renderItems();
+      }
+    } catch (_) {}
   }
 
   els.quickPasteBtn.addEventListener('click', async () => {
@@ -496,7 +562,7 @@
     renderItems();
   });
 
-  els.refreshBtn.addEventListener('click', fetchState);
+  els.refreshBtn.addEventListener('click', () => fetchState(true));
 
   els.textInput.addEventListener('input', () => {
     els.textInput.style.height = 'auto';
@@ -597,9 +663,10 @@
     }
   });
 
+  let uploadKeySeq = 0;
   function handleSelectedFiles(fileList) {
     for (const file of fileList) {
-      const key = `${file.name}_${file.size}_${file.lastModified}_${Date.now()}_${Math.random()}`;
+      const key = `u_${++uploadKeySeq}_${Date.now()}`;
       const task = {
         key,
         file,
@@ -724,6 +791,13 @@
         signal: task.controller.signal,
       });
       if (!compResp.ok) throw new Error('合并校验失败');
+      try {
+        const created = await compResp.json();
+        if (created && created.id && !state.items.some((x) => x.id === created.id)) {
+          state.items.unshift(created);
+          renderItems();
+        }
+      } catch (_) {}
 
       task.status = 'completed';
       task.receivedBytes = task.totalBytes;

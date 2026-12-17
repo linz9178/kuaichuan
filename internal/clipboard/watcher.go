@@ -81,3 +81,14 @@ func (w *Watcher) MarkSelfSeq(seq uint32) {
 	w.lastSeq = seq
 	w.mu.Unlock()
 }
+
+// MarkSelfDigest records the digest of a payload written by Kuaichuan itself so even if Windows
+// Clipboard History (Win+V) bumps the sequence number after CloseClipboard, it will never echo back.
+func (w *Watcher) MarkSelfDigest(digest string) {
+	if digest == "" {
+		return
+	}
+	w.mu.Lock()
+	w.lastDigest = digest
+	w.mu.Unlock()
+}

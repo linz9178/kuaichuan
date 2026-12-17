@@ -551,3 +551,64 @@ func TestMultiEngineAutoPortCrossMappingAndOpenOnPhones(t *testing.T) {
 		t.Fatalf("expected Shutdown to stop self-started daemons (hdc=%v adb=%v)", hdcRunning, adbRunning)
 	}
 }
+
+func TestOpenURLDetectsExitZeroFailureAndStatusChangeOnURLDiff(t *testing.T) {
+	runner := &mockRunner{running: true}
+	runner.handler = func(exe string, args []string) (string, error) {
+		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, "android.intent.action.VIEW") {
+			// Android `am start` prints "Error:" while still exiting with status 0.
+			return "Starting: Intent { act=android.intent.action.VIEW }\r\nError: Activity not started, unable to resolve Intent\r\n", nil
+		}
+		return "", nil
+	}
+
+	changes := 0
+	mgr := NewDualManagerWithRunner(18899, "", "", runner, func(Status) {
+		changes++
+	})
+	mgr.setStatus(Status{
+		State:        StateConnected,
+		Engine:       "adb",
+		ADBPath:      `C:\fake\adb.exe`,
+		TunnelActive: true,
+		PhoneURL:     "http://127.0.0.1:18899",
+		PhoneURLs:    []PhoneEndpoint{{Label: "Android · ADB", Engine: "adb", URL: "http://127.0.0.1:18899", CanAutoOpen: true}},
+		Devices: []DeviceSummary{{
+			Serial:       "DEV1",
+			Engine:       "adb",
+			PhoneURL:     "http://127.0.0.1:18899",
+			CanAutoOpen:  true,
+			State:        "connected",
+			TunnelActive: true,
+		}},
+	})
+	if _, err := mgr.OpenURLOnPhones(context.Background()); err == nil {
+		t.Fatalf("expected OpenURLOnPhones to fail when am start outputs Error: with exit 0")
+	}
+
+	before := changes
+	// Same Device count (1) and same primary PhoneURL, but PhoneURLs second endpoint added -> must emit change.
+	mgr.setStatus(Status{
+		State:        StateConnected,
+		Engine:       "adb",
+		ADBPath:      `C:\fake\adb.exe`,
+		TunnelActive: true,
+		PhoneURL:     "http://127.0.0.1:18899",
+		PhoneURLs: []PhoneEndpoint{
+			{Label: "Android · ADB", Engine: "adb", URL: "http://127.0.0.1:18899", CanAutoOpen: true},
+			{Label: "iPhone USB", Engine: "ios_usb", URL: "http://172.20.10.2:18899", CanAutoOpen: false},
+		},
+		Devices: []DeviceSummary{{
+			Serial:       "DEV1",
+			Engine:       "adb",
+			PhoneURL:     "http://127.0.0.1:18899",
+			CanAutoOpen:  true,
+			State:        "connected",
+			TunnelActive: true,
+		}},
+	})
+	if changes != before+1 {
+		t.Fatalf("expected setStatus to detect PhoneURLs change even when len(Devices) unchanged, changes=%d before=%d", changes, before)
+	}
+}

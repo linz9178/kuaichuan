@@ -10,6 +10,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
+	"math/bits"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,7 +39,7 @@ func DecodeDIBToPNG(dib []byte) ([]byte, error) {
 	if height < 0 {
 		height = -height
 	}
-	if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+	if width <= 0 || height <= 0 || width > 16384 || height > 16384 || int64(width)*int64(height) > 64_000_000 {
 		return nil, fmt.Errorf("invalid dib dimensions: %dx%d", width, height)
 	}
 
@@ -52,8 +53,25 @@ func DecodeDIBToPNG(dib []byte) ([]byte, error) {
 	}
 
 	pixelOffset := headerSize
-	if headerSize == 40 && compression == biBitfields {
-		pixelOffset += 12
+	var rMask, gMask, bMask, aMask uint32
+	useMasks := false
+	if compression == biBitfields && bitCount == 32 {
+		if headerSize == 40 {
+			if len(dib) < 52 {
+				return nil, errors.New("dib bitfields masks truncated")
+			}
+			rMask = binary.LittleEndian.Uint32(dib[40:44])
+			gMask = binary.LittleEndian.Uint32(dib[44:48])
+			bMask = binary.LittleEndian.Uint32(dib[48:52])
+			pixelOffset += 12
+			useMasks = rMask != 0 && gMask != 0 && bMask != 0
+		} else if headerSize >= 56 && len(dib) >= 56 {
+			rMask = binary.LittleEndian.Uint32(dib[40:44])
+			gMask = binary.LittleEndian.Uint32(dib[44:48])
+			bMask = binary.LittleEndian.Uint32(dib[48:52])
+			aMask = binary.LittleEndian.Uint32(dib[52:56])
+			useMasks = rMask != 0 && gMask != 0 && bMask != 0
+		}
 	}
 	stride := ((width*bitCount + 31) / 32) * 4
 	needed := pixelOffset + stride*height
@@ -72,14 +90,30 @@ func DecodeDIBToPNG(dib []byte) ([]byte, error) {
 		rowStart := pixelOffset + srcY*stride
 		for x := 0; x < width; x++ {
 			off := rowStart + x*(bitCount/8)
-			b := dib[off]
-			g := dib[off+1]
-			r := dib[off+2]
-			a := uint8(255)
-			if bitCount == 32 {
-				a = dib[off+3]
+			var r, g, b, a uint8
+			if useMasks {
+				px := binary.LittleEndian.Uint32(dib[off : off+4])
+				r = extractMaskedChannel(px, rMask)
+				g = extractMaskedChannel(px, gMask)
+				b = extractMaskedChannel(px, bMask)
+				if aMask != 0 {
+					a = extractMaskedChannel(px, aMask)
+				} else {
+					a = uint8(px >> 24)
+				}
 				if a != 0 {
 					hasNonZeroAlpha = true
+				}
+			} else {
+				b = dib[off]
+				g = dib[off+1]
+				r = dib[off+2]
+				a = 255
+				if bitCount == 32 {
+					a = dib[off+3]
+					if a != 0 {
+						hasNonZeroAlpha = true
+					}
 				}
 			}
 			img.SetNRGBA(x, y, color.NRGBA{R: r, G: g, B: b, A: a})
@@ -98,6 +132,22 @@ func DecodeDIBToPNG(dib []byte) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+func extractMaskedChannel(px, mask uint32) uint8 {
+	if mask == 0 {
+		return 0
+	}
+	shift := bits.TrailingZeros32(mask)
+	maxVal := mask >> shift
+	val := (px & mask) >> shift
+	if maxVal == 255 {
+		return uint8(val)
+	}
+	if maxVal == 0 {
+		return 0
+	}
+	return uint8((val*255 + maxVal/2) / maxVal)
 }
 
 // EncodeImageToDIB encodes an image as a universal 24-bit BGR bottom-up BI_RGB Windows CF_DIB payload,

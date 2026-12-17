@@ -528,15 +528,8 @@ body {
   white-space: nowrap;
 }
 
-/* Floating Batch Bar above Composer */
+/* Floating Batch Bar stacked cleanly inside Composer Dock */
 .batch-bar {
-  position: fixed;
-  left: var(--s-3);
-  right: var(--s-3);
-  bottom: 116px;
-  z-index: 25;
-  max-width: 616px;
-  margin: 0 auto;
   padding: var(--s-2) var(--s-3);
   border-radius: var(--r-lg);
   display: flex;

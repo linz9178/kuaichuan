@@ -3,6 +3,8 @@
 package desktop
 
 import (
+	"encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"unicode/utf16"
 
 	toast "git.sr.ht/~jackmordaunt/go-toast/v2"
 	"golang.org/x/sys/windows/registry"
@@ -70,9 +73,26 @@ func SetSendToEnabled(enable bool) error {
 		"$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('%s'); $s.TargetPath = '%s'; $s.WorkingDirectory = '%s'; $s.Description = '通过 USB 快传发送给手机'; $s.Save()",
 		esc(lnkPath), esc(exePath), esc(filepath.Dir(exePath)),
 	)
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script)
+	encoded := encodePowerShellUTF16LE(script)
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-EncodedCommand", encoded)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		msg := strings.TrimSpace(string(out))
+		if msg != "" {
+			return fmt.Errorf("%s: %w", msg, err)
+		}
+		return err
+	}
+	return nil
+}
+
+func encodePowerShellUTF16LE(script string) string {
+	u16 := utf16.Encode([]rune(script))
+	raw := make([]byte, len(u16)*2)
+	for i, v := range u16 {
+		binary.LittleEndian.PutUint16(raw[i*2:i*2+2], v)
+	}
+	return base64.StdEncoding.EncodeToString(raw)
 }
 
 // IsAutoStartEnabled checks HKCU Run key for Kuaichuan autostart.

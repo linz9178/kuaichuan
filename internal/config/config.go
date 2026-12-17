@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
+
+var saveMu sync.Mutex
 
 const (
 	// AutoPort tells Kuaichuan to prefer DefaultPort and automatically pick a free port when busy.
@@ -108,6 +111,9 @@ func Load(path string) (Config, error) {
 
 // Save writes configuration atomically to path.
 func Save(path string, cfg Config) error {
+	saveMu.Lock()
+	defer saveMu.Unlock()
+
 	cfg = cfg.Normalize()
 	cfg.Version = CurrentVersion
 	dir := filepath.Dir(path)

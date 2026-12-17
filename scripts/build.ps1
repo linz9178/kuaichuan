@@ -16,7 +16,7 @@ try {
     }
 
     Write-Host "==> Running Go tests..." -ForegroundColor Cyan
-    go test -v ./...
+    go test -count=1 -v ./...
     if ($LASTEXITCODE -ne 0) {
         throw "go test failed with exit code $LASTEXITCODE"
     }

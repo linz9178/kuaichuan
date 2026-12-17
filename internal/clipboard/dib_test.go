@@ -131,3 +131,39 @@ func TestBuildDropFilesPayloadUnicode(t *testing.T) {
 		t.Fatalf("unexpected decoded drop paths: %#v", parts)
 	}
 }
+
+func TestDecodeDIB32BitfieldsCustomRGBAMasks(t *testing.T) {
+	// 1x1 top-down 32-bit BI_BITFIELDS with RGBA masks (R in low byte, B in byte 2).
+	hdr := make([]byte, 52)
+	binary.LittleEndian.PutUint32(hdr[0:4], 40)
+	binary.LittleEndian.PutUint32(hdr[4:8], 1)
+	h := int32(-1)
+	binary.LittleEndian.PutUint32(hdr[8:12], uint32(h))
+	binary.LittleEndian.PutUint16(hdr[12:14], 1)
+	binary.LittleEndian.PutUint16(hdr[14:16], 32)
+	binary.LittleEndian.PutUint32(hdr[16:20], biBitfields)
+	binary.LittleEndian.PutUint32(hdr[40:44], 0x000000FF) // Red mask
+	binary.LittleEndian.PutUint32(hdr[44:48], 0x0000FF00) // Green mask
+	binary.LittleEndian.PutUint32(hdr[48:52], 0x00FF0000) // Blue mask
+
+	// Pixel bytes: R=217, G=119, B=87, A=255
+	dib := append(hdr, 217, 119, 87, 255)
+	pngBytes, err := DecodeDIBToPNG(dib)
+	if err != nil {
+		t.Fatalf("DecodeDIBToPNG BI_BITFIELDS failed: %v", err)
+	}
+	img, err := png.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("png.Decode failed: %v", err)
+	}
+	if got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA); got != (color.NRGBA{R: 217, G: 119, B: 87, A: 255}) {
+		t.Fatalf("BI_BITFIELDS RGB channel mask mismatch: got %+v", got)
+	}
+
+	// Verify MarkSelfDigest records digest cleanly without panicking.
+	w := NewWatcher(false, nil)
+	w.MarkSelfDigest("abc123")
+	if w.lastDigest != "abc123" {
+		t.Fatalf("expected lastDigest updated, got %q", w.lastDigest)
+	}
+}

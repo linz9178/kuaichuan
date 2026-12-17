@@ -521,7 +521,10 @@ html, body {
 
 .mini-status-dot.connected { background: var(--sage); }
 .mini-status-dot.unauthorized,
+.mini-status-dot.needs_setup,
 .mini-status-dot.connecting { background: var(--ochre); }
+.mini-status-dot.error,
+.mini-status-dot.no_hdc { background: var(--crimson); }
 
 .stage-title {
   margin: 0;

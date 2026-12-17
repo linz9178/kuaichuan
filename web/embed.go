@@ -17,7 +17,7 @@ func DesktopFS() fs.FS {
 	return sub
 }
 
-// MobileFS returns the embedded filesystem for the HarmonyOS browser PWA UI.
+// MobileFS returns the embedded filesystem for the universal mobile browser PWA UI.
 func MobileFS() fs.FS {
 	sub, err := fs.Sub(assets, "mobile")
 	if err != nil {

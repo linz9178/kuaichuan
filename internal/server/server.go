@@ -137,7 +137,8 @@ func (s *Server) Handler() http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			if r.URL.Path == "/" || r.URL.Path == "/index.html" || r.URL.Path == "/sw.js" {
+			switch r.URL.Path {
+			case "/", "/index.html", "/sw.js", "/app.js", "/style.css", "/manifest.json":
 				w.Header().Set("Cache-Control", "no-store")
 			}
 			fileSrv.ServeHTTP(w, r)
@@ -565,16 +566,43 @@ func (s *Server) handleBatchDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Keep only targets that still exist on disk so we never hand out an empty ZIP or falsely mark vanished files picked.
+	var existing []store.Item
+	for _, it := range targets {
+		if it.LocalPath == "" {
+			continue
+		}
+		fi, err := os.Stat(it.LocalPath)
+		if err != nil {
+			continue
+		}
+		if it.Kind == store.KindFolder && !fi.IsDir() {
+			continue
+		}
+		if (it.Kind == store.KindFile || it.Kind == store.KindImage) && fi.IsDir() {
+			continue
+		}
+		existing = append(existing, it)
+	}
+	if len(existing) == 0 {
+		writeError(w, http.StatusNotFound, "暂无可下载的待取文件（可能已被移动或删除）")
+		return
+	}
+
 	zipName := fmt.Sprintf("Kuaichuan_批量打包_%s.zip", time.Now().Format("20060102_150405"))
 	setContentDisposition(w, "attachment", zipName)
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Cache-Control", "no-store")
-	if err := store.StreamBatchZip(w, targets); err != nil {
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if err := store.StreamBatchZip(w, existing); err != nil {
 		return
 	}
 
-	ids := make([]string, 0, len(targets))
-	for _, it := range targets {
+	ids := make([]string, 0, len(existing))
+	for _, it := range existing {
 		if it.Direction == store.DirPCToPhone {
 			ids = append(ids, it.ID)
 		}
@@ -594,6 +622,11 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 		setContentDisposition(w, "attachment", "clip.txt")
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Length", strconv.Itoa(len(it.Text)))
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		_, _ = io.WriteString(w, it.Text)
 		if it.Direction == store.DirPCToPhone {
 			s.store.MarkPicked(id)
@@ -602,9 +635,18 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if it.Kind == store.KindFolder {
+		fi, err := os.Stat(it.LocalPath)
+		if err != nil || !fi.IsDir() {
+			writeError(w, http.StatusNotFound, "本地文件夹已不存在")
+			return
+		}
 		setContentDisposition(w, "attachment", it.Name+".zip")
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		if err := store.StreamFolderZip(w, it.LocalPath); err == nil && it.Direction == store.DirPCToPhone {
 			s.store.MarkPicked(id)
 		}
@@ -630,7 +672,7 @@ func (s *Server) handleDownloadItem(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, it.Name, fi.ModTime(), f)
 
 	rangeHdr := r.Header.Get("Range")
-	if it.Direction == store.DirPCToPhone && (rangeHdr == "" || strings.HasPrefix(rangeHdr, "bytes=0-")) {
+	if r.Method != http.MethodHead && it.Direction == store.DirPCToPhone && (rangeHdr == "" || strings.HasPrefix(rangeHdr, "bytes=0-")) {
 		s.store.MarkPicked(id)
 	}
 }
@@ -654,6 +696,8 @@ func (s *Server) handlePreviewItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setContentDisposition(w, "inline", it.Name)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox")
 	if it.MimeType != "" {
 		w.Header().Set("Content-Type", it.MimeType)
 	}

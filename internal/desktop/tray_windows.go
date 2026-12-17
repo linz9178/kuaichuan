@@ -255,8 +255,9 @@ func (t *Tray) addIcon(tooltip string) {
 func (t *Tray) ShowBalloon(title, message string) {
 	t.mu.Lock()
 	hwnd := t.hwnd
+	closed := t.closed
 	t.mu.Unlock()
-	if hwnd == 0 {
+	if hwnd == 0 || closed {
 		return
 	}
 	var nid notifyIconDataW

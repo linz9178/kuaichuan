@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kuaichuan-pwa-v8';
+const CACHE_NAME = 'kuaichuan-pwa-v9';
 const SHELL_ASSETS = [
   '/',
   '/index.html',
@@ -41,6 +41,6 @@ self.addEventListener('fetch', (event) => {
         }
         return resp;
       })
-      .catch(() => caches.match(event.request))
+      .catch(() => caches.match(event.request).then((hit) => hit || (event.request.mode === 'navigate' ? caches.match('/') : undefined)))
   );
 });

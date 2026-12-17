@@ -199,6 +199,7 @@ func (w *Watcher) WriteText(text string) error {
 		return err
 	}
 	w.MarkSelfText(text)
+	w.MarkSelfDigest(hashText(text))
 	w.MarkSelfSeq(getClipboardSeq())
 	return nil
 }
@@ -238,6 +239,7 @@ func (w *Watcher) WriteFiles(paths []string) error {
 	if err != nil {
 		return err
 	}
+	w.MarkSelfDigest(hashText(strings.Join(valid, "\n")))
 	w.MarkSelfSeq(getClipboardSeq())
 	return nil
 }
@@ -276,6 +278,7 @@ func (w *Watcher) WriteImageFile(path string) error {
 	if err != nil {
 		return err
 	}
+	w.MarkSelfDigest(hashText(clean))
 	w.MarkSelfSeq(getClipboardSeq())
 	return nil
 }

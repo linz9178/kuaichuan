@@ -157,26 +157,29 @@ func listPresentUSBDeviceIDsWindows() []string {
 	}
 	flags := uintptr(cmGetIDListFilterEnumerator | cmGetIDListFilterPresent)
 
-	var charLen uint32
-	ret, _, _ := procCMGetDeviceIDSizeW.Call(
-		uintptr(unsafe.Pointer(&charLen)),
-		uintptr(unsafe.Pointer(filter)),
-		flags,
-	)
-	if ret != 0 || charLen <= 1 {
-		return nil
+	for attempt := 0; attempt < 2; attempt++ {
+		var charLen uint32
+		ret, _, _ := procCMGetDeviceIDSizeW.Call(
+			uintptr(unsafe.Pointer(&charLen)),
+			uintptr(unsafe.Pointer(filter)),
+			flags,
+		)
+		if ret != 0 || charLen <= 1 {
+			return nil
+		}
+		allocLen := charLen + 256
+		buf := make([]uint16, allocLen)
+		ret, _, _ = procCMGetDeviceIDListW.Call(
+			uintptr(unsafe.Pointer(filter)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(allocLen),
+			flags,
+		)
+		if ret == 0 {
+			return splitMultiUTF16(buf)
+		}
 	}
-	buf := make([]uint16, charLen)
-	ret, _, _ = procCMGetDeviceIDListW.Call(
-		uintptr(unsafe.Pointer(filter)),
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(charLen),
-		flags,
-	)
-	if ret != 0 {
-		return nil
-	}
-	return splitMultiUTF16(buf)
+	return nil
 }
 
 func locateDevNode(instanceID string) uint32 {
@@ -219,7 +222,7 @@ func readDevNodeString(devInst, prop uint32) string {
 
 func readDevNodeMultiString(devInst, prop uint32) []string {
 	var regType uint32
-	buf := make([]uint16, 512)
+	buf := make([]uint16, 1024)
 	bufBytes := uint32(len(buf) * 2)
 	ret, _, _ := procCMGetDevNodeRegistryPropW.Call(
 		uintptr(devInst),

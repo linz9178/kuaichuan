@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -143,7 +144,7 @@ func (a *App) Startup(ctx context.Context) {
 
 	if err := a.srv.Start(); err != nil {
 		a.mu.Lock()
-		a.serverError = err.Error()
+		a.serverError = fmt.Sprintf("本地传输服务启动失败：%v（可在偏好设置中更换端口）", err)
 		a.mu.Unlock()
 	} else {
 		prefPhonePort := a.cfg.Port
@@ -177,6 +178,9 @@ func (a *App) OnSecondInstance(data options.SecondInstanceData) {
 		p := strings.TrimSpace(arg)
 		if p == "" || strings.HasPrefix(p, "-") {
 			continue
+		}
+		if !filepath.IsAbs(p) && strings.TrimSpace(data.WorkingDirectory) != "" {
+			p = filepath.Join(data.WorkingDirectory, p)
 		}
 		if _, err := os.Stat(p); err == nil {
 			paths = append(paths, p)
@@ -368,6 +372,8 @@ func (a *App) MediaHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self' data:; media-src 'self'; sandbox")
 		if it.MimeType != "" {
 			w.Header().Set("Content-Type", it.MimeType)
 		}
@@ -399,7 +405,10 @@ func (a *App) GetState() StateSnapshot {
 
 // PickFiles opens a native multi-file chooser dialog and adds selected files to the relay.
 func (a *App) PickFiles() ([]store.Item, error) {
-	paths, err := runtime.OpenMultipleFilesDialog(a.ctx, runtime.OpenDialogOptions{
+	a.mu.RLock()
+	ctx := a.ctx
+	a.mu.RUnlock()
+	paths, err := runtime.OpenMultipleFilesDialog(ctx, runtime.OpenDialogOptions{
 		Title: "选择要传给手机的文件",
 	})
 	if err != nil || len(paths) == 0 {
@@ -410,7 +419,10 @@ func (a *App) PickFiles() ([]store.Item, error) {
 
 // PickFolder opens a native folder chooser dialog and adds the folder as a streaming ZIP item.
 func (a *App) PickFolder() (*store.Item, error) {
-	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+	a.mu.RLock()
+	ctx := a.ctx
+	a.mu.RUnlock()
+	dir, err := runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{
 		Title: "选择要传给手机的文件夹",
 	})
 	if err != nil || dir == "" {
@@ -477,7 +489,13 @@ func (a *App) CopyText(text string) error {
 		}
 		a.clipWatcher.MarkSelfText(text)
 	}
-	return runtime.ClipboardSetText(a.ctx, text)
+	a.mu.RLock()
+	ctx := a.ctx
+	a.mu.RUnlock()
+	if ctx == nil {
+		return errors.New("剪贴板暂不可用")
+	}
+	return runtime.ClipboardSetText(ctx, text)
 }
 
 // CopyItem copies any relay item (text, image, file, or folder) directly onto the Windows clipboard so
@@ -588,9 +606,10 @@ func (a *App) OpenOnPhone() (string, error) {
 func (a *App) ChooseReceiveDir() (string, error) {
 	a.mu.RLock()
 	curr := a.cfg.ReceiveDir
+	ctx := a.ctx
 	a.mu.RUnlock()
 
-	dir, err := runtime.OpenDirectoryDialog(a.ctx, runtime.OpenDialogOptions{
+	dir, err := runtime.OpenDirectoryDialog(ctx, runtime.OpenDialogOptions{
 		Title:            "选择接收手机文件的默认文件夹",
 		DefaultDirectory: curr,
 	})
@@ -603,6 +622,9 @@ func (a *App) ChooseReceiveDir() (string, error) {
 
 	a.mu.Lock()
 	a.cfg.ReceiveDir = dir
+	if strings.HasPrefix(a.serverError, "原接收目录") {
+		a.serverError = ""
+	}
 	cfgCopy := a.cfg
 	cfgPath := a.cfgPath
 	a.mu.Unlock()
@@ -621,6 +643,9 @@ func (a *App) ResetReceiveDir() (string, error) {
 	}
 	a.mu.Lock()
 	a.cfg.ReceiveDir = dir
+	if strings.HasPrefix(a.serverError, "原接收目录") {
+		a.serverError = ""
+	}
 	cfgCopy := a.cfg
 	cfgPath := a.cfgPath
 	a.mu.Unlock()
@@ -656,16 +681,17 @@ func (a *App) ResetAllSettings() (config.Config, error) {
 		actualPort, shifted, err := a.srv.Restart(def.Port)
 		if err != nil {
 			a.mu.Lock()
-			a.serverError = err.Error()
+			a.serverError = fmt.Sprintf("本地传输服务启动失败：%v（可在偏好设置中更换端口）", err)
 			a.mu.Unlock()
 			return def, err
 		}
 		a.mu.Lock()
 		a.serverError = ""
 		a.mu.Unlock()
-		a.hdcMgr.SetPort(actualPort, config.DefaultPort, shifted)
+		a.hdcMgr.Configure(actualPort, config.DefaultPort, shifted, def.HDCPath, def.ADBPath)
+	} else {
+		a.hdcMgr.SetToolPaths(def.HDCPath, def.ADBPath)
 	}
-	a.hdcMgr.SetToolPaths(def.HDCPath, def.ADBPath)
 	return def, nil
 }
 
@@ -691,7 +717,7 @@ func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, er
 		actualPort, shifted, err := a.srv.Restart(next.Port)
 		if err != nil {
 			a.mu.Lock()
-			a.serverError = err.Error()
+			a.serverError = fmt.Sprintf("本地传输服务启动失败：%v（可在偏好设置中更换端口）", err)
 			a.mu.Unlock()
 			return next, err
 		}
@@ -702,9 +728,10 @@ func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, er
 		if prefPhonePort == config.AutoPort {
 			prefPhonePort = config.DefaultPort
 		}
-		a.hdcMgr.SetPort(actualPort, prefPhonePort, shifted)
+		a.hdcMgr.Configure(actualPort, prefPhonePort, shifted, next.HDCPath, next.ADBPath)
+	} else {
+		a.hdcMgr.SetToolPaths(next.HDCPath, next.ADBPath)
 	}
-	a.hdcMgr.SetToolPaths(next.HDCPath, next.ADBPath)
 	return next, nil
 }
 

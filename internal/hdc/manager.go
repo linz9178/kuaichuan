@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -101,10 +102,12 @@ type Manager struct {
 	status             Status
 	startedHDC         bool
 	startedADB         bool
+	loopStarted        bool
 	hdcVersion         string
 	adbVersion         string
 	lastADBRefreshSig  string
 	lastADBRefreshAt   time.Time
+	adbRefreshAttempts int
 	forceADBRefresh    bool
 	hdcOSCache         map[string]string
 	adbInfoCache       map[string]string
@@ -253,7 +256,7 @@ func (m *Manager) SetPort(pcPort, preferredPhonePort int, autoPort bool) {
 			}
 		}
 	}
-	m.Reconnect()
+	m.wakeIfStarted()
 }
 
 // SetHDCPath updates the optional custom hdc.exe override and triggers a probe.
@@ -262,7 +265,7 @@ func (m *Manager) SetHDCPath(path string) {
 	m.hdcOverride = strings.TrimSpace(path)
 	m.hdcVersion = ""
 	m.mu.Unlock()
-	m.Reconnect()
+	m.wakeIfStarted()
 }
 
 // SetADBPath updates the optional custom adb.exe override and triggers a probe.
@@ -271,7 +274,7 @@ func (m *Manager) SetADBPath(path string) {
 	m.adbOverride = strings.TrimSpace(path)
 	m.adbVersion = ""
 	m.mu.Unlock()
-	m.Reconnect()
+	m.wakeIfStarted()
 }
 
 // SetToolPaths updates both optional custom hdc.exe and adb.exe overrides and triggers an immediate probe.
@@ -282,13 +285,38 @@ func (m *Manager) SetToolPaths(hdcPath, adbPath string) {
 	m.hdcVersion = ""
 	m.adbVersion = ""
 	m.mu.Unlock()
-	m.Reconnect()
+	m.wakeIfStarted()
 }
 
-// Reconnect wakes up the watchdog immediately to re-check USB targets and tunnels.
+// Configure updates port and custom tool paths atomically with a single poll wakeup.
+func (m *Manager) Configure(pcPort, preferredPhonePort int, autoPort bool, hdcPath, adbPath string) {
+	m.mu.Lock()
+	m.hdcOverride = strings.TrimSpace(hdcPath)
+	m.adbOverride = strings.TrimSpace(adbPath)
+	m.hdcVersion = ""
+	m.adbVersion = ""
+	m.mu.Unlock()
+	m.SetPort(pcPort, preferredPhonePort, autoPort)
+}
+
+func (m *Manager) wakeIfStarted() {
+	m.mu.RLock()
+	running := m.loopStarted
+	m.mu.RUnlock()
+	if !running {
+		return
+	}
+	select {
+	case m.reconnectCh <- struct{}{}:
+	default:
+	}
+}
+
+// Reconnect wakes up the watchdog immediately to re-check USB targets and tunnels (with forced ADB refresh if needed).
 func (m *Manager) Reconnect() {
 	m.mu.Lock()
 	m.forceADBRefresh = true
+	m.adbRefreshAttempts = 0
 	m.mu.Unlock()
 	select {
 	case m.reconnectCh <- struct{}{}:
@@ -298,11 +326,21 @@ func (m *Manager) Reconnect() {
 
 // Start launches the watchdog loop and keeps it running until ctx is cancelled or Shutdown is called.
 func (m *Manager) Start(ctx context.Context) {
+	m.mu.Lock()
+	m.loopStarted = true
+	m.mu.Unlock()
+
 	m.wg.Add(1)
 	go func() {
 		defer m.wg.Done()
 		m.quickUSBNetPass()
 		m.poll(ctx)
+
+		// Drain any pre-start wakeup token so we don't immediately execute a duplicate poll on launch.
+		select {
+		case <-m.reconnectCh:
+		default:
+		}
 
 		ticker := time.NewTicker(2500 * time.Millisecond)
 		defer ticker.Stop()
@@ -368,9 +406,10 @@ func (m *Manager) OpenURLOnPhones(ctx context.Context) (int, error) {
 			}
 		}
 		cancel()
-		if err != nil {
+		lowerOut := strings.ToLower(out)
+		if err != nil || strings.Contains(lowerOut, "error:") || strings.Contains(lowerOut, "failed to start") || strings.Contains(lowerOut, "[fail]") {
 			msg := strings.TrimSpace(out)
-			if msg == "" {
+			if msg == "" && err != nil {
 				msg = err.Error()
 			}
 			lastErr = fmt.Errorf("%s", msg)
@@ -530,11 +569,18 @@ func buildUSBNetDevices(adapters []USBNetAdapter, pcPort int) ([]DeviceSummary, 
 }
 
 func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhonePort int) ([]DeviceSummary, string) {
-	m.ensureHDCServer(ctx, hdcPath)
+	m.ensureHDCServer(ctx, hdcPath, false)
 
 	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	out, err := m.runner.Run(listCtx, hdcPath, "list", "targets")
 	cancel()
+	if err != nil && strings.TrimSpace(out) == "" {
+		// Auto-recover once if a previously running hdc server died unexpectedly.
+		m.ensureHDCServer(ctx, hdcPath, true)
+		retryCtx, retryCancel := context.WithTimeout(ctx, 5*time.Second)
+		out, err = m.runner.Run(retryCtx, hdcPath, "list", "targets")
+		retryCancel()
+	}
 	if err != nil && strings.TrimSpace(out) == "" {
 		return nil, fmt.Sprintf("执行 hdc list targets 失败: %v", err)
 	}
@@ -662,12 +708,14 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 	m.forceADBRefresh = false
 	lastSig := m.lastADBRefreshSig
 	lastAt := m.lastADBRefreshAt
+	attempts := m.adbRefreshAttempts
 	m.mu.Unlock()
 
 	if !probe.HasADBInterface {
-		if lastSig != "" {
+		if lastSig != "" || attempts > 0 {
 			m.mu.Lock()
 			m.lastADBRefreshSig = ""
+			m.adbRefreshAttempts = 0
 			m.mu.Unlock()
 		}
 	} else if len(targets) == 0 {
@@ -675,10 +723,15 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 		if sig == "" {
 			sig = "present"
 		}
-		if forceRefresh || sig != lastSig || time.Since(lastAt) > 15*time.Second {
+		if sig != lastSig {
+			attempts = 0
+		}
+		shouldRetry := forceRefresh || sig != lastSig || (attempts < 2 && time.Since(lastAt) > 12*time.Second)
+		if shouldRetry {
 			m.mu.Lock()
 			m.lastADBRefreshSig = sig
 			m.lastADBRefreshAt = time.Now()
+			m.adbRefreshAttempts = attempts + 1
 			m.mu.Unlock()
 
 			m.restartADBServer(ctx, adbPath)
@@ -689,6 +742,10 @@ func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhone
 				targets = ParseADBDevices(reOut)
 			}
 		}
+	} else if attempts > 0 {
+		m.mu.Lock()
+		m.adbRefreshAttempts = 0
+		m.mu.Unlock()
 	}
 	seen := make(map[string]bool, len(targets))
 	var result []DeviceSummary
@@ -995,13 +1052,13 @@ func endpointLabel(engine string) string {
 	}
 }
 
-func (m *Manager) ensureHDCServer(ctx context.Context, hdcPath string) {
+func (m *Manager) ensureHDCServer(ctx context.Context, hdcPath string, forceCheck bool) {
 	m.mu.Lock()
 	alreadyStarted := m.startedHDC
 	haveVer := m.hdcVersion != ""
 	m.mu.Unlock()
 
-	if !alreadyStarted && !m.runner.IsProcessRunning(ctx, filepath.Base(hdcPath)) {
+	if (forceCheck || !alreadyStarted) && !m.runner.IsProcessRunning(ctx, filepath.Base(hdcPath)) {
 		sCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		_, err := m.runner.Run(sCtx, hdcPath, "start")
 		cancel()
@@ -1189,8 +1246,9 @@ func (m *Manager) setStatus(next Status) {
 		prev.PhoneUSBName != next.PhoneUSBName ||
 		prev.TunnelActive != next.TunnelActive ||
 		prev.Message != next.Message ||
-		len(prev.Devices) != len(next.Devices) ||
-		strings.Join(prev.USBNetIPs, ",") != strings.Join(next.USBNetIPs, ",")
+		!slices.Equal(prev.Devices, next.Devices) ||
+		!slices.Equal(prev.PhoneURLs, next.PhoneURLs) ||
+		!slices.Equal(prev.USBNetIPs, next.USBNetIPs)
 	m.status = next
 	cb := m.onChange
 	m.mu.Unlock()

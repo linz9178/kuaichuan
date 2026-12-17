@@ -254,3 +254,113 @@ func TestAutoPortFallbackAndHotRestart(t *testing.T) {
 		t.Fatalf("loopback and wails origins must always be allowed")
 	}
 }
+
+func TestServerSecurityHeadersHEADAndMissingFiles(t *testing.T) {
+	recvDir := t.TempDir()
+	st, err := store.NewStore(recvDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	mockFS := fstest.MapFS{
+		"index.html": {Data: []byte("<html>PWA</html>")},
+		"app.js":     {Data: []byte("console.log('ok');")},
+		"style.css":  {Data: []byte("body{}")},
+	}
+	srv := New(18899, 4, st, stubUSB{}, mockFS)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Mobile JS/CSS must disable HTTP caching so version upgrades never serve stale scripts.
+	for _, asset := range []string{"/app.js", "/style.css"} {
+		resp, err := http.Get(ts.URL + asset)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("expected Cache-Control=no-store for %s, got %q", asset, got)
+		}
+	}
+
+	// 2. Preview endpoint must include sandbox CSP and nosniff (mitigates SVG/HTML XSS).
+	svgPath := filepath.Join(t.TempDir(), "diagram.svg")
+	if err := os.WriteFile(svgPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svgItem, err := st.AddLocalPath(svgPath, store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevResp, err := http.Get(ts.URL + "/api/v1/items/" + svgItem.ID + "/preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prevResp.Body.Close()
+	if prevResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("expected X-Content-Type-Options=nosniff, got %q", prevResp.Header.Get("X-Content-Type-Options"))
+	}
+	if !strings.Contains(prevResp.Header.Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("expected sandbox CSP on preview, got %q", prevResp.Header.Get("Content-Security-Policy"))
+	}
+
+	// 3. HEAD requests must NOT mark items picked and must NOT stream folder/batch ZIP bodies.
+	folderDir := filepath.Join(t.TempDir(), "素材")
+	if err := os.MkdirAll(folderDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folderDir, "a.txt"), []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	folderItem, err := st.AddLocalPath(folderDir, store.DirPCToPhone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{
+		ts.URL + "/api/v1/items/" + svgItem.ID + "/download",
+		ts.URL + "/api/v1/items/" + folderItem.ID + "/download",
+		ts.URL + "/api/v1/items/batch-download",
+	} {
+		headResp, err := http.Head(u)
+		if err != nil || headResp.StatusCode != http.StatusOK {
+			t.Fatalf("HEAD %s failed: resp=%v err=%v", u, headResp, err)
+		}
+		headBody, _ := io.ReadAll(headResp.Body)
+		headResp.Body.Close()
+		if len(headBody) != 0 {
+			t.Fatalf("HEAD %s returned non-empty body (%d bytes)", u, len(headBody))
+		}
+	}
+	if got, _ := st.GetItem(svgItem.ID); got.Picked {
+		t.Fatalf("HEAD must not mark file item picked")
+	}
+	if got, _ := st.GetItem(folderItem.ID); got.Picked {
+		t.Fatalf("HEAD must not mark folder item picked")
+	}
+
+	// 4. Vanished folder and vanished batch targets must return 404 (not empty 200 ZIP).
+	_ = os.RemoveAll(folderDir)
+	_ = os.Remove(svgPath)
+
+	missingFolderResp, err := http.Get(ts.URL + "/api/v1/items/" + folderItem.ID + "/download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingFolderResp.Body.Close()
+	if missingFolderResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for deleted folder, got %d", missingFolderResp.StatusCode)
+	}
+
+	missingBatchResp, err := http.Get(ts.URL + "/api/v1/items/batch-download")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingBatchResp.Body.Close()
+	if missingBatchResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for batch download when all targets vanished, got %d", missingBatchResp.StatusCode)
+	}
+	if got, _ := st.GetItem(folderItem.ID); got.Picked {
+		t.Fatalf("vanished folder must not be marked picked")
+	}
+}
