@@ -98,15 +98,18 @@ type Manager struct {
 	findADBFn          func(string) string
 	detectUSBNetFn     func() USBProbeResult
 
-	status           Status
-	startedHDC       bool
-	startedADB       bool
-	hdcVersion       string
-	adbVersion       string
-	hdcOSCache       map[string]string
-	adbInfoCache     map[string]string
-	activeHDCTunnels map[string]tunnelBinding
-	activeADBTunnels map[string]tunnelBinding
+	status             Status
+	startedHDC         bool
+	startedADB         bool
+	hdcVersion         string
+	adbVersion         string
+	lastADBRefreshSig  string
+	lastADBRefreshAt   time.Time
+	forceADBRefresh    bool
+	hdcOSCache         map[string]string
+	adbInfoCache       map[string]string
+	activeHDCTunnels   map[string]tunnelBinding
+	activeADBTunnels   map[string]tunnelBinding
 
 	reconnectCh chan struct{}
 	stopCh      chan struct{}
@@ -284,6 +287,9 @@ func (m *Manager) SetToolPaths(hdcPath, adbPath string) {
 
 // Reconnect wakes up the watchdog immediately to re-check USB targets and tunnels.
 func (m *Manager) Reconnect() {
+	m.mu.Lock()
+	m.forceADBRefresh = true
+	m.mu.Unlock()
 	select {
 	case m.reconnectCh <- struct{}{}:
 	default:
@@ -448,15 +454,24 @@ func (m *Manager) poll(ctx context.Context) {
 	hdcPath := findHDC(hdcOverride)
 	adbPath := findADB(adbOverride)
 
+	// Run read-only USB-Net & PnP phone probe first (<1ms) so pollADB immediately knows
+	// whether Windows sees a present ADB Interface (fixing Windows libusb same-VID/PID hotplug bug).
 	var (
-		wg         sync.WaitGroup
-		hdcDevs    []DeviceSummary
-		adbDevs    []DeviceSummary
+		probe      USBProbeResult
 		usbNetDevs []DeviceSummary
 		usbNetIPs  []string
-		probe      USBProbeResult
-		hdcErrMsg  string
-		adbErrMsg  string
+	)
+	if detectUSBNet != nil {
+		probe = detectUSBNet()
+		usbNetDevs, usbNetIPs = buildUSBNetDevices(probe.Adapters, pcPort)
+	}
+
+	var (
+		wg        sync.WaitGroup
+		hdcDevs   []DeviceSummary
+		adbDevs   []DeviceSummary
+		hdcErrMsg string
+		adbErrMsg string
 	)
 
 	if hdcPath != "" {
@@ -470,15 +485,7 @@ func (m *Manager) poll(ctx context.Context) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			adbDevs, adbErrMsg = m.pollADB(ctx, adbPath, pcPort, prefPhonePort)
-		}()
-	}
-	if detectUSBNet != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			probe = detectUSBNet()
-			usbNetDevs, usbNetIPs = buildUSBNetDevices(probe.Adapters, pcPort)
+			adbDevs, adbErrMsg = m.pollADB(ctx, adbPath, pcPort, prefPhonePort, probe)
 		}()
 	}
 	wg.Wait()
@@ -626,17 +633,63 @@ func (m *Manager) pollHDC(ctx context.Context, hdcPath string, pcPort, prefPhone
 	return result, lastErr
 }
 
-func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhonePort int) ([]DeviceSummary, string) {
+func (m *Manager) pollADB(ctx context.Context, adbPath string, pcPort, prefPhonePort int, probe USBProbeResult) ([]DeviceSummary, string) {
 	m.ensureADBServer(ctx, adbPath)
 
-	listCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	listCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	out, err := m.runner.Run(listCtx, adbPath, "devices", "-l")
 	cancel()
+
+	// If the ADB daemon died/reset mid-call, cleanly restart it once and retry.
+	if err != nil && isADBDaemonFault(out, err) {
+		m.restartADBServer(ctx, adbPath)
+		retryCtx, retryCancel := context.WithTimeout(ctx, 6*time.Second)
+		out, err = m.runner.Run(retryCtx, adbPath, "devices", "-l")
+		retryCancel()
+	}
+
 	if err != nil && strings.TrimSpace(out) == "" {
 		return nil, fmt.Sprintf("执行 adb devices 失败: %v", err)
 	}
 
 	targets := ParseADBDevices(out)
+
+	// Auto-recover from the Windows adb libusb hotplug bug:
+	// Many phones (e.g. Honor/Huawei) keep the exact same USB VID/PID when toggling USB Debugging ON,
+	// so adb v37's in-house libusb scanner skips re-probing interfaces until the adb daemon restarts.
+	m.mu.Lock()
+	forceRefresh := m.forceADBRefresh
+	m.forceADBRefresh = false
+	lastSig := m.lastADBRefreshSig
+	lastAt := m.lastADBRefreshAt
+	m.mu.Unlock()
+
+	if !probe.HasADBInterface {
+		if lastSig != "" {
+			m.mu.Lock()
+			m.lastADBRefreshSig = ""
+			m.mu.Unlock()
+		}
+	} else if len(targets) == 0 {
+		sig := probe.ADBHardwareSig
+		if sig == "" {
+			sig = "present"
+		}
+		if forceRefresh || sig != lastSig || time.Since(lastAt) > 15*time.Second {
+			m.mu.Lock()
+			m.lastADBRefreshSig = sig
+			m.lastADBRefreshAt = time.Now()
+			m.mu.Unlock()
+
+			m.restartADBServer(ctx, adbPath)
+			reCtx, reCancel := context.WithTimeout(ctx, 6*time.Second)
+			reOut, reErr := m.runner.Run(reCtx, adbPath, "devices", "-l")
+			reCancel()
+			if reErr == nil || strings.TrimSpace(reOut) != "" {
+				targets = ParseADBDevices(reOut)
+			}
+		}
+	}
 	seen := make(map[string]bool, len(targets))
 	var result []DeviceSummary
 	var lastErr string
@@ -862,30 +915,6 @@ func (m *Manager) buildAggregateStatus(
 		return base
 	}
 
-	if probe.AppleUSB {
-		base.State = StateNeedsSetup
-		base.Engine = "ios_usb"
-		base.OSVersion = "检测到 iPhone / iPad"
-		base.Message = "请在 iPhone 打开「设置 → 个人热点 → 允许其他人加入」（电脑需已安装 Apple 设备 / iTunes 驱动），开启后自动免配直连"
-		return base
-	}
-
-	if probe.PhoneUSB {
-		base.State = StateNeedsSetup
-		base.Engine = "usb_setup"
-		if probe.PhoneName != "" {
-			base.OSVersion = fmt.Sprintf("已插线：%s · 待开调试", probe.PhoneName)
-		} else {
-			base.OSVersion = "已插线 · 待开启 USB 调试"
-		}
-		if probe.HasHDBOnly {
-			base.Message = "手机已插线，但当前仅开启了 HDB / 传输文件，未开启「USB 调试」（建议同时打开「仅充电模式下允许 ADB 调试」）；或在手机开启「USB 网络共享」免调试直连"
-		} else {
-			base.Message = "手机已插线，但尚未开启「USB 调试」（或需同时开启「仅充电模式下允许 ADB 调试」）；也可在手机打开「USB 网络共享」免调试直连"
-		}
-		return base
-	}
-
 	if errored != nil {
 		base.State = StateError
 		base.Engine = errored.Engine
@@ -905,6 +934,32 @@ func (m *Manager) buildAggregateStatus(
 		base.DeviceID = offline.Serial
 		base.OSVersion = offline.Model
 		base.Message = "检测到手机但通道未就绪，请检查数据线或切换为「传输文件」模式"
+		return base
+	}
+
+	if probe.AppleUSB {
+		base.State = StateNeedsSetup
+		base.Engine = "ios_usb"
+		base.OSVersion = "检测到 iPhone / iPad"
+		base.Message = "请在 iPhone 打开「设置 → 个人热点 → 允许其他人加入」（电脑需已安装 Apple 设备 / iTunes 驱动），开启后自动免配直连"
+		return base
+	}
+
+	if probe.PhoneUSB {
+		base.State = StateNeedsSetup
+		base.Engine = "usb_setup"
+		if probe.PhoneName != "" {
+			base.OSVersion = fmt.Sprintf("已插线：%s · 待开调试", probe.PhoneName)
+		} else {
+			base.OSVersion = "已插线 · 待开启 USB 调试"
+		}
+		if probe.HasADBInterface {
+			base.Message = "已检测到手机 USB 调试接口，正在自动重置 ADB 通道，请稍候 2 秒或点右上角刷新"
+		} else if probe.HasHDBOnly {
+			base.Message = "手机已插线，但当前仅开启了 HDB / 传输文件，未开启「USB 调试」（建议同时打开「仅充电模式下允许 ADB 调试」）；或在手机开启「USB 网络共享」免调试直连"
+		} else {
+			base.Message = "手机已插线，但尚未开启「USB 调试」（或需同时开启「仅充电模式下允许 ADB 调试」）；也可在手机打开「USB 网络共享」免调试直连"
+		}
 		return base
 	}
 
@@ -972,12 +1027,11 @@ func (m *Manager) ensureHDCServer(ctx context.Context, hdcPath string) {
 
 func (m *Manager) ensureADBServer(ctx context.Context, adbPath string) {
 	m.mu.Lock()
-	alreadyStarted := m.startedADB
 	haveVer := m.adbVersion != ""
 	m.mu.Unlock()
 
-	if !alreadyStarted && !m.runner.IsProcessRunning(ctx, filepath.Base(adbPath)) {
-		sCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	if !m.runner.IsProcessRunning(ctx, filepath.Base(adbPath)) {
+		sCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		_, err := m.runner.Run(sCtx, adbPath, "start-server")
 		cancel()
 		if err == nil {
@@ -999,6 +1053,32 @@ func (m *Manager) ensureADBServer(ctx context.Context, adbPath string) {
 			}
 		}
 	}
+}
+
+func (m *Manager) restartADBServer(ctx context.Context, adbPath string) {
+	kCtx, kCancel := context.WithTimeout(ctx, 4*time.Second)
+	_, _ = m.runner.Run(kCtx, adbPath, "kill-server")
+	kCancel()
+
+	sCtx, sCancel := context.WithTimeout(ctx, 10*time.Second)
+	_, err := m.runner.Run(sCtx, adbPath, "start-server")
+	sCancel()
+	if err == nil {
+		m.mu.Lock()
+		m.startedADB = true
+		m.mu.Unlock()
+	}
+}
+
+func isADBDaemonFault(out string, err error) bool {
+	combined := strings.ToLower(out)
+	if err != nil {
+		combined += " " + strings.ToLower(err.Error())
+	}
+	return strings.Contains(combined, "protocol fault") ||
+		strings.Contains(combined, "connection reset") ||
+		strings.Contains(combined, "cannot connect to daemon") ||
+		strings.Contains(combined, "daemon not running")
 }
 
 func (m *Manager) getHDCVersion() string {

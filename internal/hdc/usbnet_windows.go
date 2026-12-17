@@ -4,6 +4,7 @@ package hdc
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -44,6 +45,7 @@ func DetectUSBNetState() USBProbeResult {
 		}
 	}
 
+	var adbIDs []string
 	for _, id := range ids {
 		devInst := locateDevNode(id)
 		if devInst == 0 {
@@ -54,7 +56,7 @@ func DetectUSBNetState() USBProbeResult {
 		desc := readDevNodeString(devInst, cmDRPDeviceDesc)
 		compat := readDevNodeMultiString(devInst, cmDRPCompatibleIDs)
 
-		isPhone, name, isHDB := ClassifyUSBPhoneNode(id, devClass, friendly, desc, compat)
+		isPhone, name, isHDB, isADB := ClassifyUSBPhoneNode(id, devClass, friendly, desc, compat)
 		if !isPhone {
 			continue
 		}
@@ -62,9 +64,17 @@ func DetectUSBNetState() USBProbeResult {
 		if isHDB {
 			res.HasHDBOnly = true
 		}
+		if isADB {
+			res.HasADBInterface = true
+			adbIDs = append(adbIDs, strings.ToUpper(strings.TrimSpace(id)))
+		}
 		if res.PhoneName == "" && name != "" {
 			res.PhoneName = name
 		}
+	}
+	if len(adbIDs) > 0 {
+		sort.Strings(adbIDs)
+		res.ADBHardwareSig = strings.Join(adbIDs, "|")
 	}
 	return res
 }

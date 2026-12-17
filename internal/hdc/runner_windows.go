@@ -5,28 +5,39 @@ package hdc
 import (
 	"bytes"
 	"context"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 )
 
-type osRunner struct{}
+type osRunner struct {
+	mu      sync.Mutex
+	adbProc *os.Process
+}
 
 func newOSRunner() Runner {
 	return &osRunner{}
 }
 
 func (r *osRunner) Run(ctx context.Context, exe string, args ...string) (string, error) {
+	if isADBExecutable(exe) && len(args) > 0 {
+		switch args[0] {
+		case "start-server":
+			return r.startADBServerDetached(ctx, exe)
+		case "kill-server":
+			return r.killADBServer(ctx, exe)
+		}
+	}
+
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	if isADBExecutable(exe) {
-		// Windows 11 built-in winusb.inf devices (e.g. Honor / Huawei / Android MS OS Descriptors)
-		// often use non-Google DeviceInterfaceGUIDs; ADB_LIBUSB=1 discovers them by USB class 0xFF/0x42/0x01.
-		if _, exists := os.LookupEnv("ADB_LIBUSB"); !exists {
-			cmd.Env = append(os.Environ(), "ADB_LIBUSB=1")
-		}
+		cmd.Env = adbEnv()
 	}
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -35,12 +46,112 @@ func (r *osRunner) Run(ctx context.Context, exe string, args ...string) (string,
 	return out.String(), err
 }
 
+// startADBServerDetached launches `adb nodaemon server` directly with nil stdio pipes so Go's exec.Cmd
+// never hangs waiting for a forked daemon to close inherited stdout/stderr handles on Windows.
+func (r *osRunner) startADBServerDetached(ctx context.Context, exe string) (string, error) {
+	if isTCPPortOpen("127.0.0.1:5037") {
+		return "already running", nil
+	}
+
+	cmd := exec.Command(exe, "nodaemon", "server")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.Env = adbEnv()
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+
+	proc := cmd.Process
+	r.mu.Lock()
+	r.adbProc = proc
+	r.mu.Unlock()
+
+	go func() {
+		_ = cmd.Wait()
+		r.mu.Lock()
+		if r.adbProc == proc {
+			r.adbProc = nil
+		}
+		r.mu.Unlock()
+	}()
+
+	// Wait until adb server opens TCP 127.0.0.1:5037.
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if isTCPPortOpen("127.0.0.1:5037") {
+			// adb v37 libusb on Windows executes its initial in-house USB bus scan ~2s after server start.
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(2200 * time.Millisecond):
+			}
+			return "daemon started", nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(120 * time.Millisecond):
+		}
+	}
+	return "", context.DeadlineExceeded
+}
+
+func (r *osRunner) killADBServer(ctx context.Context, exe string) (string, error) {
+	killCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	cmd := exec.CommandContext(killCtx, exe, "kill-server")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.Env = adbEnv()
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	err := cmd.Run()
+	cancel()
+
+	r.mu.Lock()
+	proc := r.adbProc
+	r.adbProc = nil
+	r.mu.Unlock()
+	if proc != nil {
+		_ = proc.Kill()
+	}
+
+	// Wait briefly until port 5037 closes cleanly before restarting.
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) && isTCPPortOpen("127.0.0.1:5037") {
+		time.Sleep(100 * time.Millisecond)
+	}
+	return out.String(), err
+}
+
+func adbEnv() []string {
+	// Windows 11 built-in winusb.inf devices (Honor / Huawei / Android MS OS Descriptors)
+	// often expose custom DeviceInterfaceGUIDs; ADB_LIBUSB=1 discovers them by USB class 0xFF/0x42/0x01.
+	if _, exists := os.LookupEnv("ADB_LIBUSB"); !exists {
+		return append(os.Environ(), "ADB_LIBUSB=1")
+	}
+	return os.Environ()
+}
+
 func isADBExecutable(exe string) bool {
 	base := strings.ToLower(filepath.Base(exe))
 	return base == "adb.exe" || base == "adb"
 }
 
+func isTCPPortOpen(addr string) bool {
+	conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
 func (r *osRunner) IsProcessRunning(ctx context.Context, processName string) bool {
+	if strings.EqualFold(processName, "adb.exe") || strings.EqualFold(processName, "adb") {
+		return isTCPPortOpen("127.0.0.1:5037")
+	}
 	cmd := exec.CommandContext(ctx, "tasklist", "/FI", "IMAGENAME eq "+processName, "/NH")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	out, err := cmd.Output()

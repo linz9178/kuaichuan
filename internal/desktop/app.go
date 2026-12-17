@@ -631,6 +631,44 @@ func (a *App) ResetReceiveDir() (string, error) {
 	return dir, nil
 }
 
+// ResetAllSettings restores all preferences, port (auto), receive directory (default C-drive Downloads),
+// and custom tool paths back to clean factory defaults and applies them immediately without restart.
+func (a *App) ResetAllSettings() (config.Config, error) {
+	def := config.Default().Normalize()
+	if err := a.storeMgr.SetReceiveDir(def.ReceiveDir); err != nil {
+		return def, err
+	}
+
+	a.mu.Lock()
+	a.cfg = def
+	cfgPath := a.cfgPath
+	a.mu.Unlock()
+
+	if cfgPath != "" {
+		if err := config.Save(cfgPath, def); err != nil {
+			return def, err
+		}
+	}
+	if a.clipWatcher != nil {
+		a.clipWatcher.SetEnabled(def.AutoSyncPCClipboard)
+	}
+	if a.srv != nil {
+		actualPort, shifted, err := a.srv.Restart(def.Port)
+		if err != nil {
+			a.mu.Lock()
+			a.serverError = err.Error()
+			a.mu.Unlock()
+			return def, err
+		}
+		a.mu.Lock()
+		a.serverError = ""
+		a.mu.Unlock()
+		a.hdcMgr.SetPort(actualPort, config.DefaultPort, shifted)
+	}
+	a.hdcMgr.SetToolPaths(def.HDCPath, def.ADBPath)
+	return def, nil
+}
+
 // UpdateConfig persists port (0 = auto) and custom hdc.exe / adb.exe paths, applying changes immediately.
 func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, error) {
 	a.mu.Lock()

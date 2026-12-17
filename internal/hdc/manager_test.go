@@ -262,17 +262,26 @@ func TestClassifyUSBNetAdapterAndAppleUSB(t *testing.T) {
 		t.Fatalf("expected non-iOS devices ignored")
 	}
 
-	if isPhone, name, isHDB := ClassifyUSBPhoneNode(
+	if isPhone, name, isHDB, isADB := ClassifyUSBPhoneNode(
 		`USB\VID_339B&PID_107F&MI_00\9&1234`,
 		"WPD",
 		"DemoPhone X",
 		"MTP USB Device",
 		[]string{`USB\MS_COMP_MTP`},
-	); !isPhone || name != "DemoPhone X" || isHDB {
-		t.Fatalf("expected WPD MTP phone detected with real name, got (%v, %q, %v)", isPhone, name, isHDB)
+	); !isPhone || name != "DemoPhone X" || isHDB || isADB {
+		t.Fatalf("expected WPD MTP phone detected with real name, got (%v, %q, %v, %v)", isPhone, name, isHDB, isADB)
 	}
-	if isPhone, _, isHDB := ClassifyUSBPhoneNode(
+	if isPhone, name, isHDB, isADB := ClassifyUSBPhoneNode(
 		`USB\VID_339B&PID_107F&MI_02\9&1234`,
+		"USBDevice",
+		"ADB Interface",
+		"WinUSB 设备",
+		[]string{`USB\Class_ff&SubClass_42&Prot_01`},
+	); !isPhone || name != "" || isHDB || !isADB {
+		t.Fatalf("expected ADB WinUSB interface detected without generic name, got (%v, %q, %v, %v)", isPhone, name, isHDB, isADB)
+	}
+	if isPhone, _, isHDB, _ := ClassifyUSBPhoneNode(
+		`USB\VID_339B&PID_107F&MI_03\9&1234`,
 		"",
 		"HDB Interface",
 		"",
@@ -280,7 +289,7 @@ func TestClassifyUSBNetAdapterAndAppleUSB(t *testing.T) {
 	); !isPhone || !isHDB {
 		t.Fatalf("expected HDB Interface detected, got (%v, %v)", isPhone, isHDB)
 	}
-	if isPhone, _, _ := ClassifyUSBPhoneNode(
+	if isPhone, _, _, _ := ClassifyUSBPhoneNode(
 		`USB\VID_0B05&PID_1BED&MI_00\9&1234`,
 		"USBDevice",
 		"AURA LED Controller",
@@ -288,6 +297,64 @@ func TestClassifyUSBNetAdapterAndAppleUSB(t *testing.T) {
 		[]string{`USB\Class_03&SubClass_00&Prot_00`},
 	); isPhone {
 		t.Fatalf("expected motherboard RGB controller rejected")
+	}
+}
+
+func TestADBAutoRestartWhenWindowsSeesADBInterface(t *testing.T) {
+	restarted := false
+	adbReverse := false
+	runner := &mockRunner{running: true}
+	runner.handler = func(exe string, args []string) (string, error) {
+		cmd := strings.Join(args, " ")
+		switch {
+		case cmd == "kill-server":
+			restarted = true
+			return "", nil
+		case cmd == "start-server":
+			return "daemon started", nil
+		case cmd == "version":
+			return "Version 37.0.3-16887417\r\n", nil
+		case cmd == "devices -l":
+			if !restarted {
+				// Simulate Windows libusb same-VID/PID hotplug cache miss before restart.
+				return "List of devices attached\r\n\r\n", nil
+			}
+			return "List of devices attached\r\nSERIAL_ADB_002 device model:Demo_Phone\r\n", nil
+		case strings.Contains(cmd, "getprop ro.config.marketing_name"):
+			return "DemoPhone\r\n", nil
+		case strings.Contains(cmd, "getprop ro.build.display.id"):
+			return "Android 14\r\n", nil
+		case strings.HasSuffix(cmd, "reverse --list"):
+			if adbReverse {
+				return "UsbFfs tcp:18899 tcp:18899\r\n", nil
+			}
+			return "", nil
+		case strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18899"):
+			adbReverse = true
+			return "18899\r\n", nil
+		}
+		return "", nil
+	}
+
+	fakeADB := t.TempDir() + `\adb.exe`
+	if err := os.WriteFile(fakeADB, []byte("adb"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewDualManagerWithRunner(18899, "", fakeADB, runner, nil)
+	mgr.findHDCFn = func(string) string { return "" }
+	mgr.SetUSBNetDetector(func() USBProbeResult {
+		return USBProbeResult{
+			PhoneUSB:        true,
+			PhoneName:       "DemoPhone",
+			HasADBInterface: true,
+			ADBHardwareSig:  `USB\VID_339B&PID_107F&MI_02\9&1234`,
+		}
+	})
+
+	mgr.poll(context.Background())
+	st := mgr.Status()
+	if !restarted || !adbReverse || st.State != StateConnected || st.Engine != "adb" {
+		t.Fatalf("expected automatic ADB restart & connection on hotplug miss, got restarted=%v reverse=%v st=%+v", restarted, adbReverse, st)
 	}
 }
 

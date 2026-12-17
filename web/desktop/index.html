@@ -331,12 +331,13 @@
       </div>
       <div class="modal-foot space-between">
         <div class="foot-left">
-          <button class="ghost-btn danger" id="quitAppBtn">完全退出程序</button>
-          <span class="version-tag mono" id="appVersionTag">v1.4.1</span>
+          <button class="ghost-btn danger" id="quitAppBtn" type="button">完全退出程序</button>
+          <span class="version-tag mono" id="appVersionTag">v1.4.2</span>
         </div>
         <div class="foot-right">
-          <button class="btn" data-close="settingsModal">取消</button>
-          <button class="btn primary" id="saveSettingsBtn">保存设置</button>
+          <button class="btn" id="resetAllSettingsBtn" type="button" title="将接收目录、端口、工具路径与自动化开关一键恢复为出厂默认值">恢复默认设置</button>
+          <button class="btn" data-close="settingsModal" type="button">取消</button>
+          <button class="btn primary" id="saveSettingsBtn" type="button">保存设置</button>
         </div>
       </div>
     </div>

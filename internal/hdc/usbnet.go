@@ -17,11 +17,13 @@ type USBNetAdapter struct {
 
 // USBProbeResult summarizes read-only Windows USB network adapters and physically connected smartphones.
 type USBProbeResult struct {
-	Adapters   []USBNetAdapter
-	AppleUSB   bool
-	PhoneUSB   bool
-	PhoneName  string
-	HasHDBOnly bool
+	Adapters        []USBNetAdapter
+	AppleUSB        bool
+	PhoneUSB        bool
+	PhoneName       string
+	HasHDBOnly      bool
+	HasADBInterface bool
+	ADBHardwareSig  string
 }
 
 var usbNetDenyTokens = []string{
@@ -141,11 +143,11 @@ func ParseAppleUSBDevicePresent(instanceIDs []string) bool {
 // ClassifyUSBPhoneNode checks whether a present USB PnP node is a real plugged-in smartphone interface
 // (WPD/MTP portable device, ADB/HDC/HDB mobile interface) rather than PC peripherals like RGB controllers,
 // mice, keyboards, hubs, or audio devices.
-func ClassifyUSBPhoneNode(instanceID, devClass, friendly, desc string, compatIDs []string) (isPhone bool, name string, isHDB bool) {
+func ClassifyUSBPhoneNode(instanceID, devClass, friendly, desc string, compatIDs []string) (isPhone bool, name string, isHDB bool, isADB bool) {
 	upperID := strings.ToUpper(strings.TrimSpace(instanceID))
 	// Apple iOS devices are handled separately by ParseAppleUSBDevicePresent so they get iOS-specific guidance.
 	if strings.Contains(upperID, "VID_05AC") {
-		return false, "", false
+		return false, "", false, false
 	}
 
 	cls := strings.ToUpper(strings.TrimSpace(devClass))
@@ -156,6 +158,7 @@ func ClassifyUSBPhoneNode(instanceID, devClass, friendly, desc string, compatIDs
 			isPhone = true
 		case strings.Contains(c, "CLASS_FF&SUBCLASS_42&PROT_01"): // ADB interface
 			isPhone = true
+			isADB = true
 		case strings.Contains(c, "CLASS_FF&SUBCLASS_50&PROT_01"): // HDC interface
 			isPhone = true
 		case strings.Contains(c, "CLASS_FF&SUBCLASS_48&PROT_01"): // HDB interface
@@ -173,9 +176,13 @@ func ClassifyUSBPhoneNode(instanceID, devClass, friendly, desc string, compatIDs
 		isPhone = true
 		isHDB = true
 	}
+	if strings.Contains(combinedName, "adb interface") {
+		isPhone = true
+		isADB = true
+	}
 
 	if !isPhone {
-		return false, "", false
+		return false, "", false, false
 	}
 
 	if friendly != "" && !isGenericUSBName(friendly) {
@@ -183,7 +190,7 @@ func ClassifyUSBPhoneNode(instanceID, devClass, friendly, desc string, compatIDs
 	} else if desc != "" && !isGenericUSBName(desc) {
 		name = strings.TrimSpace(desc)
 	}
-	return true, name, isHDB
+	return true, name, isHDB, isADB
 }
 
 func isGenericUSBName(name string) bool {
@@ -198,6 +205,7 @@ func isGenericUSBName(name string) bool {
 		"usb mass storage",
 		"usb device",
 		"generic usb",
+		"winusb",
 		"hdb interface",
 		"adb interface",
 		"hdc interface",

@@ -84,6 +84,7 @@
     intSendTo: document.getElementById('intSendTo'),
     intAutoStart: document.getElementById('intAutoStart'),
     quitAppBtn: document.getElementById('quitAppBtn'),
+    resetAllSettingsBtn: document.getElementById('resetAllSettingsBtn'),
     saveSettingsBtn: document.getElementById('saveSettingsBtn'),
     toast: document.getElementById('toast'),
   };
@@ -873,6 +874,20 @@
     if (!api()) return;
     await api().QuitApp();
   });
+
+  if (els.resetAllSettingsBtn) {
+    els.resetAllSettingsBtn.addEventListener('click', async () => {
+      if (!api()) return;
+      try {
+        const def = await api().ResetAllSettings();
+        applyConfig(def, null);
+        els.serverErrorBanner.hidden = true;
+        showToast('已一键恢复全部默认设置并即时生效');
+      } catch (e) {
+        showToast('恢复默认设置失败：' + e);
+      }
+    });
+  }
 
   els.saveSettingsBtn.addEventListener('click', async () => {
     if (!api()) return;
