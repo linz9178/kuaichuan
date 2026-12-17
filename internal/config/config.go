@@ -9,6 +9,8 @@ import (
 )
 
 const (
+	// AutoPort tells Kuaichuan to prefer DefaultPort and automatically pick a free port when busy.
+	AutoPort           = 0
 	DefaultPort        = 18899
 	DefaultChunkSizeMB = 4
 	CurrentVersion     = 2
@@ -28,11 +30,11 @@ type Config struct {
 	NotifyOnReceive     bool   `json:"notifyOnReceive"`
 }
 
-// Default returns a Config populated with safe defaults.
+// Default returns a Config populated with safe zero-config defaults.
 func Default() Config {
 	return Config{
 		Version:             CurrentVersion,
-		Port:                DefaultPort,
+		Port:                AutoPort,
 		ReceiveDir:          defaultReceiveDir(),
 		ChunkSizeMB:         DefaultChunkSizeMB,
 		AutoCopyFromPhone:   true,
@@ -60,12 +62,13 @@ func DefaultConfigPath() (string, error) {
 }
 
 // Normalize fills missing or out-of-range fields with safe defaults.
+// Port == 0 is preserved to indicate automatic port selection.
 func (c Config) Normalize() Config {
 	if c.Version < CurrentVersion {
 		c.Version = CurrentVersion
 	}
-	if c.Port < 1024 || c.Port > 65535 {
-		c.Port = DefaultPort
+	if c.Port != AutoPort && (c.Port < 1024 || c.Port > 65535) {
+		c.Port = AutoPort
 	}
 	c.ReceiveDir = strings.TrimSpace(c.ReceiveDir)
 	if c.ReceiveDir == "" {

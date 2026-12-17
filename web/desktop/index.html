@@ -37,6 +37,11 @@
           <span class="mono" id="phoneUrlText">127.0.0.1:18899</span>
           <span class="copy-hint">复制</span>
         </button>
+        <div class="extra-url-list" id="extraUrlList" hidden></div>
+        <div class="device-actions">
+          <button class="device-act-btn accent" id="openPhoneBtn" type="button" hidden title="一键在已连接手机上直接打开网页">手机打开</button>
+          <button class="device-act-btn" id="showQrBtn" type="button" title="显示二维码与全平台连接指南">扫码连接</button>
+        </div>
       </div>
 
       <!-- Sidebar Navigation -->
@@ -159,9 +164,9 @@
 
   <!-- Guide Modal -->
   <div class="modal-backdrop" id="guideModal" hidden>
-    <div class="modal liquid-glass-strong">
+    <div class="modal liquid-glass-strong modal-lg">
       <div class="modal-head">
-        <h3>手机端无感使用指南</h3>
+        <h3>手机连接指南（免装手机 App）</h3>
         <button class="icon-close" data-close="guideModal" aria-label="关闭">
           <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
         </button>
@@ -170,17 +175,47 @@
         <div class="guide-qr-card">
           <img class="guide-qr-img" id="guideQrImg" src="/qr.png" alt="手机扫码打开地址" />
           <div class="guide-qr-info">
-            <div class="guide-qr-title">手机扫码直达</div>
-            <div class="guide-qr-desc">插上数据线且状态为「已连接」后，用华为相机或浏览器扫一扫即可直接打开，免手动输入地址。</div>
-            <code class="mono guide-qr-url" id="guideQrUrl">http://127.0.0.1:18899</code>
+            <div class="guide-qr-title">插线自动识别端口 · 扫码即开</div>
+            <div class="guide-qr-desc">无需安装手机端 App，也无需手动核对端口。插上数据线且左侧显示「已连接」后，用手机相机或浏览器扫一扫即可直连。</div>
+            <div class="guide-qr-tabs" id="guideQrTabs" hidden></div>
+            <div class="guide-qr-url-row">
+              <code class="mono guide-qr-url" id="guideQrUrl">http://127.0.0.1:18899</code>
+              <button class="btn" id="guideOpenPhoneBtn" type="button" hidden>一键在手机打开</button>
+            </div>
           </div>
         </div>
-        <ol>
-          <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于本机</code> 连点 7 次版本号开启开发者模式；再在 <code>开发人员选项</code> 中打开 <strong>USB 调试</strong>，插线时勾选「始终允许」。</li>
-          <li><strong>双引擎自动识别</strong>：支持 <strong>纯血鸿蒙 5/6/7（HDC）</strong> 与 <strong>鸿蒙 2/3/4 及所有安卓手机（ADB）</strong>，插上线待左侧显示「已连接」即代表纯 USB 隧道就绪（甚至可同时接两台手机）。</li>
-          <li><strong>手机浏览器打开地址</strong>：扫码或用手机浏览器访问 <code class="mono" id="guideUrl">http://127.0.0.1:18899</code>（可关 Wi-Fi、开飞行模式）。</li>
-          <li><strong>添加到桌面当小程序</strong>：在浏览器菜单点「添加至桌面 / 添加书签」，以后插线点图标即开，多文件还能「一键打包带走」。</li>
-        </ol>
+
+        <div class="guide-tabs" id="guidePlatformTabs" role="tablist">
+          <button class="guide-tab active" data-guide-tab="android" type="button">Android / 鸿蒙（推荐）</button>
+          <button class="guide-tab" data-guide-tab="ios" type="button">iPhone / iPad</button>
+          <button class="guide-tab" data-guide-tab="usbnet" type="button">免调试 USB 网卡</button>
+        </div>
+
+        <div class="guide-panel" data-guide-panel="android">
+          <ol>
+            <li><strong>开启 USB 调试（仅首次）</strong>：手机进入 <code>设置 → 关于手机</code> 连点 7 次版本号开启开发者模式，再打开 <strong>USB 调试</strong>；插线弹窗勾选「始终允许」。</li>
+            <li><strong>自动建立纯有线隧道</strong>：自动兼容 <strong>Android（ADB）</strong>、<strong>HarmonyOS 2–4（ADB）</strong> 与 <strong>HarmonyOS 5+（HDC）</strong>，自动分配空闲端口，开飞行模式也能高速互传。</li>
+            <li><strong>免输地址一键直达</strong>：待左侧显示「已连接」后，直接点左侧 <strong>「手机打开」</strong> 唤醒手机浏览器，或扫码访问 <code class="mono" id="guideUrl">http://127.0.0.1:18899</code>。</li>
+            <li><strong>添加到桌面随时用</strong>：在手机浏览器菜单点「添加至桌面 / 添加书签」，以后插线点图标即开即传。</li>
+          </ol>
+        </div>
+
+        <div class="guide-panel" data-guide-panel="ios" hidden>
+          <ol>
+            <li><strong>确认电脑已装 Apple 驱动（仅首次）</strong>：在 Windows 微软商店安装官方 <strong>Apple 设备（Apple Devices）</strong> 或 iTunes，用于提供 <code>Apple Mobile Device Ethernet</code> USB 网卡驱动。</li>
+            <li><strong>插线并开启 USB 个人热点</strong>：数据线连接 iPhone / iPad 与电脑并在手机上点「信任此电脑」，打开 <code>设置 → 个人热点 → 允许其他人加入</code>（数据全程走 USB 数据线，不走慢速 Wi-Fi）。</li>
+            <li><strong>自动识别 USB 网卡与端口</strong>：本软件会自动检测 USB 网卡并只绑定该 USB 网卡 IP（绝不暴露到公共 Wi-Fi）。首次使用时如 Windows 弹出防火墙提示，请点 <strong>「允许访问」</strong>。</li>
+            <li><strong>Safari 扫码直连</strong>：用 iPhone 相机扫描上方二维码，点顶部横幅即可在 Safari 中打开；也可点底部「分享 → 添加到主屏幕」。</li>
+          </ol>
+        </div>
+
+        <div class="guide-panel" data-guide-panel="usbnet" hidden>
+          <ol>
+            <li><strong>不想开「开发者选项」也能用</strong>：任意 Android 或鸿蒙手机插上 USB 数据线后，进入手机 <code>设置 → 移动网络 / 热点与共享 → USB 网络共享</code> 并开启。</li>
+            <li><strong>零驱动零配置自动识别</strong>：电脑端会自动识别 <code>RNDIS / USB NCM</code> 有线网卡，自动绑定专属地址并实时更新上方二维码。</li>
+            <li><strong>扫码直连高速传输</strong>：首次开启时若 Windows 弹出防火墙提示请点「允许访问」，随后手机扫码即可直接在浏览器中高速双向互传。</li>
+          </ol>
+        </div>
       </div>
       <div class="modal-foot">
         <button class="btn primary" data-close="guideModal">知道了</button>
@@ -208,19 +243,21 @@
             </div>
           </label>
           <label class="field">
-            <span>USB 转发端口（修改后重启生效）</span>
-            <input id="cfgPort" type="number" min="1024" max="65535" class="mono" />
+            <span>传输端口（留空或填 0 = 自动识别空闲端口，保存即时生效）</span>
+            <input id="cfgPort" type="number" min="0" max="65535" placeholder="自动（优先 18899）" class="mono" />
+            <span class="field-hint" id="activePortHint">端口冲突时会自动切换可用端口并同步映射，无需手动核对。</span>
           </label>
           <div class="field-grid">
             <label class="field">
-              <span>自定义 hdc.exe（纯血鸿蒙，留空自动探测）</span>
-              <input id="cfgHdcPath" type="text" placeholder="自动探测" class="mono" />
-            </label>
-            <label class="field">
-              <span>自定义 adb.exe（鸿蒙 4 / 安卓，留空自动探测）</span>
+              <span>自定义 adb.exe（Android / 鸿蒙 2–4，留空自动探测）</span>
               <input id="cfgAdbPath" type="text" placeholder="自动探测" class="mono" />
             </label>
+            <label class="field">
+              <span>自定义 hdc.exe（HarmonyOS 5+，留空自动探测）</span>
+              <input id="cfgHdcPath" type="text" placeholder="自动探测" class="mono" />
+            </label>
           </div>
+          <div class="field-hint">iPhone / iPad 与 USB 网络共享模式无需 adb 或 hdc，插线即用。</div>
         </div>
 
         <div class="settings-section">
@@ -294,7 +331,7 @@
       <div class="modal-foot space-between">
         <div class="foot-left">
           <button class="ghost-btn danger" id="quitAppBtn">完全退出程序</button>
-          <span class="version-tag mono" id="appVersionTag">v1.3.1</span>
+          <span class="version-tag mono" id="appVersionTag">v1.4.0</span>
         </div>
         <div class="foot-right">
           <button class="btn" data-close="settingsModal">取消</button>

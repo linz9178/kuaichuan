@@ -214,6 +214,7 @@ html, body {
 
 .usb-dot.connected { background: var(--sage); }
 .usb-dot.unauthorized,
+.usb-dot.needs_setup,
 .usb-dot.connecting { background: var(--ochre); }
 .usb-dot.error,
 .usb-dot.no_hdc { background: var(--crimson); }
@@ -275,6 +276,58 @@ html, body {
   color: var(--accent);
   font-family: var(--font-sans);
   font-weight: 500;
+}
+
+.extra-url-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+
+.extra-url-list[hidden] {
+  display: none;
+}
+
+.device-actions {
+  display: flex;
+  gap: var(--s-2);
+}
+
+.device-act-btn {
+  flex: 1;
+  height: 28px;
+  padding: 0 var(--s-2);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--hairline);
+  background: var(--bg-card);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.device-act-btn:hover {
+  border-color: var(--hairline-strong);
+  color: var(--ink-primary);
+  background: var(--bg-card-subtle);
+}
+
+.device-act-btn.accent {
+  background: var(--accent-soft);
+  border-color: rgba(217, 119, 87, 0.28);
+  color: var(--accent);
+}
+
+.device-act-btn.accent:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #faf9f5;
+}
+
+.device-act-btn[hidden] {
+  display: none;
 }
 
 /* Sidebar Navigation */
@@ -1181,6 +1234,90 @@ body.mini-mode .action-chip[data-open-id] {
   font-size: 12px;
   color: var(--accent);
   font-weight: 500;
+  word-break: break-all;
+}
+
+.guide-qr-url-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+  margin-top: 2px;
+}
+
+.guide-qr-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+}
+
+.guide-qr-tabs[hidden] {
+  display: none;
+}
+
+.guide-qr-pill {
+  height: 24px;
+  padding: 0 var(--s-2);
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--bg-parchment);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.guide-qr-pill.active {
+  background: var(--ink-primary);
+  border-color: var(--ink-primary);
+  color: #faf9f5;
+}
+
+.guide-tabs {
+  display: flex;
+  gap: var(--s-1);
+  padding: var(--s-1);
+  margin-bottom: var(--s-3);
+  border-radius: var(--r-md);
+  background: var(--bg-linen);
+  border: 1px solid var(--hairline);
+}
+
+.guide-tab {
+  flex: 1;
+  height: 30px;
+  padding: 0 var(--s-2);
+  border-radius: var(--r-sm);
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, color 0.12s;
+}
+
+.guide-tab:hover {
+  color: var(--ink-primary);
+}
+
+.guide-tab.active {
+  background: var(--bg-card);
+  color: var(--ink-primary);
+  box-shadow: 0 1px 2px rgba(20, 20, 19, 0.06);
+}
+
+.guide-panel[hidden] {
+  display: none;
+}
+
+.field-hint {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-muted);
+  line-height: 1.45;
 }
 
 .guide-body ol {

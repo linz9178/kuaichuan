@@ -120,10 +120,10 @@ func TestStreamFolderZipAndPersistence(t *testing.T) {
 	if err := os.MkdirAll(subDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(srcDir, "说明.txt"), []byte("纯血鸿蒙7快传"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(srcDir, "说明.txt"), []byte("USB有线快传测试"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(subDir, "Pura90.bin"), []byte{1, 2, 3, 4, 5}, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(subDir, "sample.bin"), []byte{1, 2, 3, 4, 5}, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -161,10 +161,10 @@ func TestStreamFolderZipAndPersistence(t *testing.T) {
 		_ = rc.Close()
 		files[f.Name] = string(b)
 	}
-	if files["说明.txt"] != "纯血鸿蒙7快传" {
+	if files["说明.txt"] != "USB有线快传测试" {
 		t.Fatalf("missing or corrupted 说明.txt: %+v", files)
 	}
-	if files["高清原图/Pura90.bin"] != string([]byte{1, 2, 3, 4, 5}) {
+	if files["高清原图/sample.bin"] != string([]byte{1, 2, 3, 4, 5}) {
 		t.Fatalf("missing or corrupted nested file: %+v", files)
 	}
 

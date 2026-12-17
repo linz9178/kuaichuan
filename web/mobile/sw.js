@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kuaichuan-pwa-v6';
+const CACHE_NAME = 'kuaichuan-pwa-v7';
 const SHELL_ASSETS = [
   '/',
   '/index.html',

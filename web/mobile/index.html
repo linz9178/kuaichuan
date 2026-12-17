@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <meta name="theme-color" content="#FAF9F5" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="USB快传" />
   <title>Kuaichuan · USB 快传</title>
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/png" href="/icon-192.png" />
@@ -28,8 +30,8 @@
 
   <main class="container">
     <section class="pwa-tip" id="pwaTip" hidden>
-      <div class="pwa-tip-text">
-        <strong>添加到桌面当小程序：</strong>点击华为浏览器菜单「添加至桌面 / 添加书签」，以后插线点图标即可秒开。
+      <div class="pwa-tip-text" id="pwaTipText">
+        <strong>添加到桌面随时用：</strong>点击浏览器菜单「添加至主屏幕 / 添加书签」，以后插线点图标即可秒开。
       </div>
       <button class="icon-btn" id="dismissTipBtn" aria-label="关闭">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>

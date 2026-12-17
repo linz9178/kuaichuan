@@ -39,36 +39,53 @@ type StateConfig struct {
 	ChunkSizeMB int    `json:"chunkSizeMB"`
 }
 
-// Server serves the Phone PWA and loopback transfer API on 127.0.0.1.
+// Server serves the Phone PWA and transfer API on 127.0.0.1 plus any active USB phone network adapter.
 type Server struct {
-	mu       sync.RWMutex
-	port     int
-	chunkMB  int
-	store    *store.Store
-	usb      USBProvider
-	mobileFS fs.FS
-	fontsFS  fs.FS
+	mu             sync.RWMutex
+	preferredPort  int
+	port           int
+	autoAssigned   bool
+	chunkMB        int
+	store          *store.Store
+	usb            USBProvider
+	mobileFS       fs.FS
+	fontsFS        fs.FS
+	allowedHosts   map[string]bool
+	extraListeners map[string]net.Listener
 
-	httpSrv *http.Server
-	ln      net.Listener
-	hub     *wsHub
+	httpSrv    *http.Server
+	wsUpgrader websocket.Upgrader
+	ln         net.Listener
+	hub        *wsHub
 }
 
-// New creates a loopback-only transfer server.
-func New(port, chunkSizeMB int, st *store.Store, usb USBProvider, mobileFS fs.FS) *Server {
-	if port < 1024 || port > 65535 {
-		port = 18899
+// New creates a transfer server (preferredPort == 0 means auto-select starting from config.DefaultPort).
+func New(preferredPort, chunkSizeMB int, st *store.Store, usb USBProvider, mobileFS fs.FS) *Server {
+	if preferredPort != config.AutoPort && (preferredPort < 1024 || preferredPort > 65535) {
+		preferredPort = config.AutoPort
+	}
+	initialPort := preferredPort
+	if initialPort == config.AutoPort {
+		initialPort = config.DefaultPort
 	}
 	if chunkSizeMB < 1 || chunkSizeMB > 16 {
-		chunkSizeMB = 4
+		chunkSizeMB = config.DefaultChunkSizeMB
 	}
 	s := &Server{
-		port:     port,
-		chunkMB:  chunkSizeMB,
-		store:    st,
-		usb:      usb,
-		mobileFS: mobileFS,
-		hub:      newWSHub(),
+		preferredPort:  preferredPort,
+		port:           initialPort,
+		chunkMB:        chunkSizeMB,
+		store:          st,
+		usb:            usb,
+		mobileFS:       mobileFS,
+		allowedHosts:   make(map[string]bool),
+		extraListeners: make(map[string]net.Listener),
+		hub:            newWSHub(),
+	}
+	s.wsUpgrader = websocket.Upgrader{
+		ReadBufferSize:  1024,
+		WriteBufferSize: 4096,
+		CheckOrigin:     s.isAllowedRequestOrigin,
 	}
 	s.httpSrv = &http.Server{
 		Handler:           s.Handler(),
@@ -130,41 +147,233 @@ func (s *Server) Handler() http.Handler {
 	return s.corsMiddleware(mux)
 }
 
-// Start binds strictly to 127.0.0.1:<port> and begins serving requests.
+// Start binds 127.0.0.1 on the preferred port or automatically finds a free port if occupied.
 func (s *Server) Start() error {
-	addr := fmt.Sprintf("127.0.0.1:%d", s.port)
-	ln, err := net.Listen("tcp", addr)
+	s.mu.Lock()
+	pref := s.preferredPort
+	s.mu.Unlock()
+
+	ln, actualPort, shifted, err := listenLoopbackAuto(pref)
 	if err != nil {
 		return err
 	}
+
 	s.mu.Lock()
 	s.ln = ln
+	s.port = actualPort
+	s.autoAssigned = shifted
 	s.mu.Unlock()
 
-	go func() {
-		err := s.httpSrv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			// Logged silently; desktop status surfaces bind failures via Start().
-			_ = err
-		}
-	}()
+	go s.serveListener(ln)
 	return nil
+}
+
+// Restart updates the preferred port and hot-rebinds loopback + any active USB-Net listeners without app restart.
+func (s *Server) Restart(newPreferredPort int) (int, bool, error) {
+	if newPreferredPort != config.AutoPort && (newPreferredPort < 1024 || newPreferredPort > 65535) {
+		newPreferredPort = config.AutoPort
+	}
+
+	s.mu.Lock()
+	currPort := s.port
+	currLN := s.ln
+	target := newPreferredPort
+	if target == config.AutoPort {
+		target = config.DefaultPort
+	}
+	if currLN != nil && currPort == target {
+		s.preferredPort = newPreferredPort
+		s.autoAssigned = false
+		s.mu.Unlock()
+		return currPort, false, nil
+	}
+
+	// Capture currently bound USB-Net IPs so we rebind them on the new port seamlessly.
+	prevUSBIPs := make([]string, 0, len(s.extraListeners))
+	oldExtra := make([]net.Listener, 0, len(s.extraListeners))
+	for ip, eln := range s.extraListeners {
+		prevUSBIPs = append(prevUSBIPs, ip)
+		oldExtra = append(oldExtra, eln)
+	}
+	s.preferredPort = newPreferredPort
+	s.mu.Unlock()
+
+	// Bind new loopback listener first so we never leave the app unserved if the system is out of sockets.
+	// If switching to a different port, currLN can remain open until newLN is bound; close old listeners right after.
+	newLN, actualPort, shifted, err := listenLoopbackAuto(newPreferredPort)
+	if err != nil {
+		return currPort, false, err
+	}
+
+	s.mu.Lock()
+	s.ln = newLN
+	s.port = actualPort
+	s.autoAssigned = shifted
+	s.extraListeners = make(map[string]net.Listener)
+	s.allowedHosts = make(map[string]bool)
+	s.mu.Unlock()
+
+	if currLN != nil {
+		_ = currLN.Close()
+	}
+	for _, eln := range oldExtra {
+		_ = eln.Close()
+	}
+
+	go s.serveListener(newLN)
+	if len(prevUSBIPs) > 0 {
+		s.SyncUSBNetIPs(prevUSBIPs)
+	}
+	return actualPort, shifted, nil
+}
+
+// SyncUSBNetIPs dynamically opens/closes per-interface HTTP listeners strictly for active USB phone network adapters
+// (e.g. Apple Mobile Device Ethernet for iPhone or RNDIS/NCM USB tethering). Never listens on 0.0.0.0.
+func (s *Server) SyncUSBNetIPs(ips []string) []string {
+	wanted := make(map[string]bool, len(ips))
+	ordered := make([]string, 0, len(ips))
+	for _, raw := range ips {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil {
+			continue
+		}
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() || v4.IsLinkLocalUnicast() || !v4.IsPrivate() {
+			continue
+		}
+		norm := v4.String()
+		if !wanted[norm] {
+			wanted[norm] = true
+			ordered = append(ordered, norm)
+		}
+	}
+
+	s.mu.Lock()
+	if s.ln == nil {
+		s.mu.Unlock()
+		return nil
+	}
+	port := s.port
+
+	// Close listeners for unplugged USB phone adapters.
+	var toClose []net.Listener
+	for ip, ln := range s.extraListeners {
+		if !wanted[ip] {
+			toClose = append(toClose, ln)
+			delete(s.extraListeners, ip)
+			delete(s.allowedHosts, ip)
+		}
+	}
+
+	// Open listeners for newly connected USB phone adapters.
+	var toServe []net.Listener
+	for _, ip := range ordered {
+		if _, exists := s.extraListeners[ip]; exists {
+			continue
+		}
+		ln, err := net.Listen("tcp", fmt.Sprintf("%s:%d", ip, port))
+		if err != nil {
+			continue
+		}
+		s.extraListeners[ip] = ln
+		s.allowedHosts[ip] = true
+		toServe = append(toServe, ln)
+	}
+
+	active := make([]string, 0, len(s.extraListeners))
+	for _, ip := range ordered {
+		if _, ok := s.extraListeners[ip]; ok {
+			active = append(active, ip)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, ln := range toClose {
+		_ = ln.Close()
+	}
+	for _, ln := range toServe {
+		go s.serveListener(ln)
+	}
+	return active
+}
+
+func (s *Server) serveListener(ln net.Listener) {
+	err := s.httpSrv.Serve(ln)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		_ = err
+	}
+}
+
+func listenLoopbackAuto(preferred int) (net.Listener, int, bool, error) {
+	target := preferred
+	if target < 1024 || target > 65535 {
+		target = config.DefaultPort
+	}
+	if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", target)); err == nil {
+		return ln, target, false, nil
+	}
+
+	for p := config.DefaultPort; p < config.DefaultPort+50; p++ {
+		if p == target {
+			continue
+		}
+		if ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+			return ln, p, true, nil
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, 0, false, err
+	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = ln.Close()
+		return nil, 0, false, errors.New("无法解析自动分配端口")
+	}
+	return ln, tcpAddr.Port, true, nil
+}
+
+// Port returns the currently active local TCP listening port.
+func (s *Server) Port() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.port
+}
+
+// AutoAssigned reports whether the server automatically shifted away from its preferred port due to a port conflict.
+func (s *Server) AutoAssigned() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.autoAssigned
 }
 
 // Addr returns the bound loopback address once started.
 func (s *Server) Addr() string {
 	s.mu.RLock()
 	ln := s.ln
+	port := s.port
 	s.mu.RUnlock()
 	if ln != nil {
 		return ln.Addr().String()
 	}
-	return fmt.Sprintf("127.0.0.1:%d", s.port)
+	return fmt.Sprintf("127.0.0.1:%d", port)
 }
 
-// Shutdown gracefully closes all WebSocket clients and the HTTP listener.
+// Shutdown gracefully closes all WebSocket clients and all HTTP listeners.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.hub.closeAll()
+	s.mu.Lock()
+	extras := make([]net.Listener, 0, len(s.extraListeners))
+	for ip, ln := range s.extraListeners {
+		extras = append(extras, ln)
+		delete(s.extraListeners, ip)
+		delete(s.allowedHosts, ip)
+	}
+	s.mu.Unlock()
+	for _, ln := range extras {
+		_ = ln.Close()
+	}
 	return s.httpSrv.Shutdown(ctx)
 }
 
@@ -185,10 +394,11 @@ func (s *Server) currentUSB() hdc.Status {
 	if s.usb != nil {
 		return s.usb.Status()
 	}
+	p := s.Port()
 	return hdc.Status{
 		State:    hdc.StateDisconnected,
-		Port:     s.port,
-		PhoneURL: fmt.Sprintf("http://127.0.0.1:%d", s.port),
+		Port:     p,
+		PhoneURL: fmt.Sprintf("http://127.0.0.1:%d", p),
 	}
 }
 
@@ -207,7 +417,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 		"uploads": s.store.Uploads(),
 		"config": StateConfig{
 			ReceiveDir:  s.store.ReceiveDir(),
-			Port:        s.port,
+			Port:        s.Port(),
 			ChunkSizeMB: s.chunkMB,
 		},
 	})
@@ -426,14 +636,8 @@ func (s *Server) handleDeleteItem(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-var wsUpgrader = websocket.Upgrader{
-	ReadBufferSize:  1024,
-	WriteBufferSize: 4096,
-	CheckOrigin:     isAllowedRequestOrigin,
-}
-
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	conn, err := s.wsUpgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
@@ -449,7 +653,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
-		if origin != "" && isAllowedOrigin(origin) {
+		if origin != "" && s.isAllowedOrigin(origin) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
@@ -463,15 +667,15 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func isAllowedRequestOrigin(r *http.Request) bool {
+func (s *Server) isAllowedRequestOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
 		return true
 	}
-	return isAllowedOrigin(origin)
+	return s.isAllowedOrigin(origin)
 }
 
-func isAllowedOrigin(origin string) bool {
+func (s *Server) isAllowedOrigin(origin string) bool {
 	if strings.HasPrefix(origin, "wails://") {
 		return true
 	}
@@ -480,7 +684,13 @@ func isAllowedOrigin(origin string) bool {
 		return false
 	}
 	host := strings.ToLower(u.Hostname())
-	return host == "127.0.0.1" || host == "localhost" || host == "wails.localhost"
+	if host == "127.0.0.1" || host == "localhost" || host == "wails.localhost" {
+		return true
+	}
+	s.mu.RLock()
+	ok := s.allowedHosts[host]
+	s.mu.RUnlock()
+	return ok
 }
 
 func setContentDisposition(w http.ResponseWriter, dispType, filename string) {

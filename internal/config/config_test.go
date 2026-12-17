@@ -15,7 +15,7 @@ func TestLoadSaveAndEnsureReceiveDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load missing file failed: %v", err)
 	}
-	if cfg.Port != DefaultPort || cfg.ChunkSizeMB != DefaultChunkSizeMB || !cfg.MinimizeToTray || !cfg.AutoCopyFromPhone || !cfg.NotifyOnReceive {
+	if cfg.Port != AutoPort || cfg.ChunkSizeMB != DefaultChunkSizeMB || !cfg.MinimizeToTray || !cfg.AutoCopyFromPhone || !cfg.NotifyOnReceive {
 		t.Fatalf("unexpected default config: %+v", cfg)
 	}
 
@@ -40,8 +40,18 @@ func TestLoadSaveAndEnsureReceiveDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load saved config failed: %v", err)
 	}
-	if loaded.Port != DefaultPort || loaded.ChunkSizeMB != DefaultChunkSizeMB {
-		t.Fatalf("expected normalized port/chunk, got %+v", loaded)
+	if loaded.Port != AutoPort || loaded.ChunkSizeMB != DefaultChunkSizeMB {
+		t.Fatalf("expected normalized auto port/chunk, got %+v", loaded)
+	}
+
+	// Explicit valid custom port persists intact.
+	custom.Port = 19001
+	if err := Save(cfgPath, custom); err != nil {
+		t.Fatalf("Save custom port failed: %v", err)
+	}
+	loaded2, err := Load(cfgPath)
+	if err != nil || loaded2.Port != 19001 {
+		t.Fatalf("expected explicit port 19001 to persist, got %+v err=%v", loaded2, err)
 	}
 	if loaded.ReceiveDir != recvDir || loaded.HDCPath != `C:\tools\hdc.exe` ||
 		loaded.AutoCopyFromPhone || !loaded.AutoSyncPCClipboard || loaded.MinimizeToTray || loaded.NotifyOnReceive {

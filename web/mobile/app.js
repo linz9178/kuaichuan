@@ -28,6 +28,7 @@
     connText: document.getElementById('connText'),
     deviceInfo: document.getElementById('deviceInfo'),
     pwaTip: document.getElementById('pwaTip'),
+    pwaTipText: document.getElementById('pwaTipText'),
     dismissTipBtn: document.getElementById('dismissTipBtn'),
     fileInput: document.getElementById('fileInput'),
     mediaInput: document.getElementById('mediaInput'),
@@ -113,6 +114,10 @@
   }
 
   const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone;
+  const isIOS = /iP(hone|ad|od)/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (els.pwaTipText && isIOS) {
+    els.pwaTipText.innerHTML = '<strong>添加到主屏幕随时用：</strong>点击 Safari 底部「分享 → 添加到主屏幕」，以后插线点图标即可秒开。';
+  }
   if (!isStandalone && !localStorage.getItem('kuaichuan_hide_tip')) {
     els.pwaTip.hidden = false;
   }
@@ -121,7 +126,7 @@
     localStorage.setItem('kuaichuan_hide_tip', '1');
   });
 
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
@@ -314,28 +319,35 @@
     } catch (e) {}
   }
 
+  async function fetchImageAsPNGBlob(id) {
+    const resp = await fetch(`/api/v1/items/${encodeURIComponent(id)}/preview`, { cache: 'no-store' });
+    if (!resp.ok) throw new Error('加载图片失败');
+    const rawBlob = await resp.blob();
+    if (rawBlob.type === 'image/png') return rawBlob;
+    const bmp = await createImageBitmap(rawBlob);
+    const canvas = document.createElement('canvas');
+    canvas.width = bmp.width;
+    canvas.height = bmp.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(bmp, 0, 0);
+    return await new Promise((resolve, reject) => {
+      canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 转换失败'))), 'image/png');
+    });
+  }
+
   async function copyImageById(id) {
     if (!navigator.clipboard || !navigator.clipboard.write || typeof ClipboardItem === 'undefined') {
       showToast('当前浏览器不支持直接复制图片，请点「保存原图」或长按大图');
       return;
     }
     try {
-      const resp = await fetch(`/api/v1/items/${encodeURIComponent(id)}/preview`, { cache: 'no-store' });
-      if (!resp.ok) throw new Error('加载图片失败');
-      const rawBlob = await resp.blob();
-      let pngBlob = rawBlob;
-      if (rawBlob.type !== 'image/png') {
-        const bmp = await createImageBitmap(rawBlob);
-        const canvas = document.createElement('canvas');
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(bmp, 0, 0);
-        pngBlob = await new Promise((resolve, reject) => {
-          canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('PNG 转换失败'))), 'image/png');
-        });
+      // Pass a Promise into ClipboardItem directly so iOS Safari preserves user-gesture activation.
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': fetchImageAsPNGBlob(id) })]);
+      } catch (_) {
+        const pngBlob = await fetchImageAsPNGBlob(id);
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
       }
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
       const item = state.items.find((x) => x.id === id);
       if (item && item.direction === 'pc_to_phone' && !item.picked) {
         markPicked(item.id);
@@ -407,10 +419,14 @@
     } catch (e) {}
     const ta = document.createElement('textarea');
     ta.value = text;
+    ta.setAttribute('readonly', '');
     ta.style.position = 'fixed';
-    ta.style.opacity = '0';
+    ta.style.top = '0';
+    ta.style.left = '-9999px';
     document.body.appendChild(ta);
+    ta.focus();
     ta.select();
+    ta.setSelectionRange(0, text.length);
     document.execCommand('copy');
     document.body.removeChild(ta);
     showToast('已复制到手机剪贴板');

@@ -30,9 +30,16 @@
     usbStateText: document.getElementById('usbStateText'),
     usbSub: document.getElementById('usbSub'),
     phoneUrlText: document.getElementById('phoneUrlText'),
+    extraUrlList: document.getElementById('extraUrlList'),
+    openPhoneBtn: document.getElementById('openPhoneBtn'),
+    showQrBtn: document.getElementById('showQrBtn'),
     guideUrl: document.getElementById('guideUrl'),
     guideQrImg: document.getElementById('guideQrImg'),
     guideQrUrl: document.getElementById('guideQrUrl'),
+    guideQrTabs: document.getElementById('guideQrTabs'),
+    guideOpenPhoneBtn: document.getElementById('guideOpenPhoneBtn'),
+    guidePlatformTabs: document.getElementById('guidePlatformTabs'),
+    activePortHint: document.getElementById('activePortHint'),
     appVersionTag: document.getElementById('appVersionTag'),
     copyUrlBtn: document.getElementById('copyUrlBtn'),
     reconnectBtn: document.getElementById('reconnectBtn'),
@@ -148,33 +155,127 @@
     els.restoreFullBtn.hidden = !state.miniMode;
   }
 
+  function setGuideTab(tabName) {
+    if (!els.guidePlatformTabs) return;
+    els.guidePlatformTabs.querySelectorAll('.guide-tab').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.guideTab === tabName);
+    });
+    document.querySelectorAll('[data-guide-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.guidePanel !== tabName;
+    });
+  }
+
+  function updateGuideQR(targetUrl) {
+    const fallbackUrl = (state.usb && state.usb.phoneUrl) || 'http://127.0.0.1:18899';
+    const url = targetUrl || fallbackUrl;
+    if (els.guideQrUrl) els.guideQrUrl.textContent = url;
+    if (els.guideQrImg) {
+      els.guideQrImg.src = `/qr.png?url=${encodeURIComponent(url)}&t=${Date.now()}`;
+    }
+    if (els.guideQrTabs) {
+      els.guideQrTabs.querySelectorAll('.guide-qr-pill').forEach((p) => {
+        p.classList.toggle('active', p.dataset.qrUrl === url);
+      });
+    }
+  }
+
+  function openGuideModal() {
+    const usb = state.usb || {};
+    const endpoints = Array.isArray(usb.phoneUrls) ? usb.phoneUrls : [];
+    if (els.guideQrTabs) {
+      if (endpoints.length > 1) {
+        els.guideQrTabs.hidden = false;
+        els.guideQrTabs.innerHTML = endpoints.map((ep, idx) => `
+          <button class="guide-qr-pill ${idx === 0 ? 'active' : ''}" data-qr-url="${escapeHtml(ep.url)}" type="button">${escapeHtml(ep.label)}</button>
+        `).join('');
+      } else {
+        els.guideQrTabs.hidden = true;
+        els.guideQrTabs.innerHTML = '';
+      }
+    }
+    if (els.guideOpenPhoneBtn) {
+      els.guideOpenPhoneBtn.hidden = !usb.canAutoOpen;
+    }
+    if (usb.engine === 'ios_usb' || usb.appleUsbDetected) {
+      setGuideTab('ios');
+    } else if (usb.engine === 'usb_net') {
+      setGuideTab('usbnet');
+    } else {
+      setGuideTab('android');
+    }
+    updateGuideQR(usb.phoneUrl);
+    els.guideModal.hidden = false;
+  }
+
   function renderUSB(usb) {
     if (!usb) return;
+    const prevUrl = state.usb && state.usb.phoneUrl;
     state.usb = usb;
     const labels = {
       connected: '已连接 · USB',
       unauthorized: '等待授权',
+      needs_setup: 'iPhone 待启用',
       connecting: '连接中',
       disconnected: '未连接手机',
-      no_hdc: '缺少驱动工具',
+      no_hdc: '就绪 · USB 网卡',
       error: '连接异常',
+    };
+    const engineLabels = {
+      adb: 'Android · ADB',
+      hdc: 'HarmonyOS · HDC',
+      ios_usb: 'iPhone USB',
+      usb_net: 'USB 网卡',
+      'hdc+adb': 'HDC + ADB',
+      multi: '多设备',
     };
     const st = usb.state || 'disconnected';
     els.usbDot.className = 'usb-dot ' + st;
     els.miniDot.className = 'mini-status-dot ' + st;
     let stateLabel = labels[st] || st;
     if (st === 'connected' && usb.engine) {
-      stateLabel = `已连接 · ${String(usb.engine).toUpperCase()}`;
+      stateLabel = `已连接 · ${engineLabels[usb.engine] || String(usb.engine).toUpperCase()}`;
     }
     els.usbStateText.textContent = stateLabel;
 
-    const sub = usb.osVersion || usb.message || '请连接数据线';
+    const sub = usb.osVersion || usb.message || '请连接手机数据线';
     els.usbSub.textContent = sub;
+    els.usbSub.title = usb.message || sub;
 
     if (usb.phoneUrl) {
       els.phoneUrlText.textContent = usb.phoneUrl.replace(/^https?:\/\//, '');
-      els.guideUrl.textContent = usb.phoneUrl;
+      if (els.guideUrl) els.guideUrl.textContent = usb.phoneUrl;
       if (els.guideQrUrl) els.guideQrUrl.textContent = usb.phoneUrl;
+      if (!els.guideModal.hidden && prevUrl !== usb.phoneUrl) {
+        updateGuideQR(usb.phoneUrl);
+      }
+    }
+
+    if (els.openPhoneBtn) {
+      els.openPhoneBtn.hidden = !usb.canAutoOpen;
+    }
+    if (els.guideOpenPhoneBtn) {
+      els.guideOpenPhoneBtn.hidden = !usb.canAutoOpen;
+    }
+
+    if (els.extraUrlList) {
+      const endpoints = Array.isArray(usb.phoneUrls) ? usb.phoneUrls : [];
+      if (endpoints.length > 1) {
+        els.extraUrlList.hidden = false;
+        els.extraUrlList.innerHTML = endpoints.slice(1).map((ep) => `
+          <button class="device-url-row" data-copy-url="${escapeHtml(ep.url)}" title="点击复制 ${escapeHtml(ep.label)} 地址">
+            <span class="mono">${escapeHtml(ep.url.replace(/^https?:\/\//, ''))}</span>
+            <span class="copy-hint">${escapeHtml(ep.label)}</span>
+          </button>
+        `).join('');
+      } else {
+        els.extraUrlList.hidden = true;
+        els.extraUrlList.innerHTML = '';
+      }
+    }
+
+    if (els.activePortHint && usb.port) {
+      const modeText = usb.autoPort ? '（端口冲突已自动切换，无需手动核对）' : '（自动可用）';
+      els.activePortHint.textContent = `当前本机监听端口：${usb.port} ${modeText}`;
     }
   }
 
@@ -229,7 +330,7 @@
         <div class="empty-state">
           <img class="empty-icon-img" src="/app-icon.png" alt="" />
           <h2 class="empty-title">插上线，随手传。</h2>
-          <div class="empty-sub">把文件或文件夹直接拖入窗口、按 Ctrl+V 粘贴截图，或在手机华为浏览器打开 <code class="mono">${escapeHtml(url)}</code></div>
+          <div class="empty-sub">支持 Android / HarmonyOS / iPhone，免装手机 App。拖入文件、按 Ctrl+V 粘贴截图，或在手机浏览器打开 <code class="mono">${escapeHtml(url)}</code></div>
         </div>`;
       return;
     }
@@ -309,7 +410,7 @@
       if (cfg.receiveDir) {
         els.openDirBtn.title = '打开接收目录：' + cfg.receiveDir;
       }
-      els.cfgPort.value = cfg.port || 18899;
+      els.cfgPort.value = cfg.port ? cfg.port : '';
       els.cfgHdcPath.value = cfg.hdcPath || '';
       if (els.cfgAdbPath) els.cfgAdbPath.value = cfg.adbPath || '';
       els.prefAutoCopyPhone.checked = !!cfg.autoCopyFromPhone;
@@ -439,12 +540,47 @@
     }
   });
 
-  els.guideBtn.addEventListener('click', () => {
-    if (els.guideQrImg) {
-      els.guideQrImg.src = '/qr.png?t=' + Date.now();
+  els.guideBtn.addEventListener('click', openGuideModal);
+  if (els.showQrBtn) {
+    els.showQrBtn.addEventListener('click', openGuideModal);
+  }
+  if (els.guidePlatformTabs) {
+    els.guidePlatformTabs.addEventListener('click', (ev) => {
+      const tab = ev.target.closest('[data-guide-tab]');
+      if (tab) setGuideTab(tab.dataset.guideTab);
+    });
+  }
+  if (els.guideQrTabs) {
+    els.guideQrTabs.addEventListener('click', (ev) => {
+      const pill = ev.target.closest('[data-qr-url]');
+      if (pill) updateGuideQR(pill.dataset.qrUrl);
+    });
+  }
+
+  async function triggerOpenOnPhone() {
+    if (!api()) return;
+    try {
+      const msg = await api().OpenOnPhone();
+      showToast(msg || '已在手机端打开快传网页');
+    } catch (e) {
+      showToast(String(e));
     }
-    els.guideModal.hidden = false;
-  });
+  }
+  if (els.openPhoneBtn) {
+    els.openPhoneBtn.addEventListener('click', triggerOpenOnPhone);
+  }
+  if (els.guideOpenPhoneBtn) {
+    els.guideOpenPhoneBtn.addEventListener('click', triggerOpenOnPhone);
+  }
+  if (els.extraUrlList) {
+    els.extraUrlList.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('[data-copy-url]');
+      if (!btn || !api()) return;
+      const u = btn.dataset.copyUrl;
+      await api().CopyText(u);
+      showToast('已复制手机端地址：' + u);
+    });
+  }
 
   els.settingsBtn.addEventListener('click', async () => {
     if (api()) {
@@ -717,19 +853,25 @@
 
   els.saveSettingsBtn.addEventListener('click', async () => {
     if (!api()) return;
-    const port = parseInt(els.cfgPort.value, 10) || 18899;
+    const rawPort = els.cfgPort.value.trim();
+    const port = rawPort === '' ? 0 : (parseInt(rawPort, 10) || 0);
     const hdcPath = els.cfgHdcPath.value.trim();
     const adbPath = els.cfgAdbPath ? els.cfgAdbPath.value.trim() : '';
-    let updated = await api().UpdateConfig(port, hdcPath, adbPath);
-    updated = await api().UpdatePreferences(
-      els.prefAutoCopyPhone.checked,
-      els.prefAutoSyncPC.checked,
-      els.prefMinimizeTray.checked,
-      els.prefNotify.checked
-    );
-    applyConfig(updated, null);
-    els.settingsModal.hidden = true;
-    showToast('设置已保存');
+    try {
+      let updated = await api().UpdateConfig(port, hdcPath, adbPath);
+      updated = await api().UpdatePreferences(
+        els.prefAutoCopyPhone.checked,
+        els.prefAutoSyncPC.checked,
+        els.prefMinimizeTray.checked,
+        els.prefNotify.checked
+      );
+      applyConfig(updated, null);
+      els.serverErrorBanner.hidden = true;
+      els.settingsModal.hidden = true;
+      showToast('设置已保存并即时生效');
+    } catch (e) {
+      showToast('保存设置失败：' + e);
+    }
   });
 
   setupEvents();

@@ -1,7 +1,7 @@
 {
   "name": "USB 快传 · Kuaichuan",
   "short_name": "USB快传",
-  "description": "纯 USB 有线高速文件与剪贴板中转站（HarmonyOS × Windows）",
+  "description": "纯 USB 有线高速文件与剪贴板中转站（Windows × Android / HarmonyOS / iPhone）",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

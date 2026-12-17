@@ -3,9 +3,11 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -25,8 +27,8 @@ type stubUSB struct{}
 func (stubUSB) Status() hdc.Status {
 	return hdc.Status{
 		State:        hdc.StateConnected,
-		DeviceID:     "6YB0226912024754",
-		OSVersion:    "MLN-AL00 7.0.0.130",
+		DeviceID:     "TEST_USB_DEV_01",
+		OSVersion:    "MobileOS 1.0",
 		Port:         18899,
 		TunnelActive: true,
 		PhoneURL:     "http://127.0.0.1:18899",
@@ -62,7 +64,7 @@ func TestServerFullFlow(t *testing.T) {
 	defer wsConn.Close()
 
 	// 2. Post text from phone.
-	resp, err := http.Post(ts.URL+"/api/v1/text", "application/json", strings.NewReader(`{"text":"来自Pura90Pro的文本"}`))
+	resp, err := http.Post(ts.URL+"/api/v1/text", "application/json", strings.NewReader(`{"text":"来自手机的测试文本"}`))
 	if err != nil || resp.StatusCode != http.StatusCreated {
 		t.Fatalf("POST /api/v1/text failed: resp=%v err=%v", resp, err)
 	}
@@ -190,5 +192,65 @@ func TestServerFullFlow(t *testing.T) {
 	}
 	if afterExtra, _ := st.GetItem(extraItem.ID); !afterExtra.Picked {
 		t.Fatalf("expected extraItem marked picked after batch-download")
+	}
+}
+
+func TestAutoPortFallbackAndHotRestart(t *testing.T) {
+	// Occupy a random local port and ask Server to prefer that exact busy port.
+	blocker, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blocker.Close()
+	busyPort := blocker.Addr().(*net.TCPAddr).Port
+
+	st, err := store.NewStore(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	srv := New(busyPort, 4, st, stubUSB{}, nil)
+	if err := srv.Start(); err != nil {
+		t.Fatalf("expected auto-port Start to succeed when preferred port %d is busy, got: %v", busyPort, err)
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}()
+
+	if srv.Port() == busyPort || !srv.AutoAssigned() {
+		t.Fatalf("expected server to shift off busyPort %d (got port=%d auto=%v)", busyPort, srv.Port(), srv.AutoAssigned())
+	}
+
+	// Verify health endpoint responds on the auto-selected port.
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/v1/health", srv.Port()))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("health check on auto port failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// Test hot Restart onto another port without full app restart.
+	oldPort := srv.Port()
+	newPort, _, err := srv.Restart(oldPort + 1)
+	if err != nil {
+		t.Fatalf("Restart failed: %v", err)
+	}
+	if newPort == oldPort {
+		t.Fatalf("expected Restart to move to a different port, still %d", newPort)
+	}
+	resp2, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/v1/health", newPort))
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("health check after Restart failed: resp=%v err=%v", resp2, err)
+	}
+	resp2.Body.Close()
+
+	// Verify origin filtering rejects arbitrary LAN hosts unless dynamically allowed.
+	if srv.isAllowedOrigin("http://192.168.99.5:18899") {
+		t.Fatalf("unexpectedly allowed unregistered origin")
+	}
+	if !srv.isAllowedOrigin("http://127.0.0.1:18899") || !srv.isAllowedOrigin("wails://wails") {
+		t.Fatalf("loopback and wails origins must always be allowed")
 	}
 }

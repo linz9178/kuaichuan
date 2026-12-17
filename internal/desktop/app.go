@@ -89,7 +89,11 @@ func NewApp(cfg config.Config, cfgPath string, mobileFS fs.FS, fontsFS fs.FS, tr
 	}
 	app.storeMgr = st
 
-	app.hdcMgr = hdc.NewDualManager(app.cfg.Port, app.cfg.HDCPath, app.cfg.ADBPath, func(st hdc.Status) {
+	initialPort := app.cfg.Port
+	if initialPort == config.AutoPort {
+		initialPort = config.DefaultPort
+	}
+	app.hdcMgr = hdc.NewDualManager(initialPort, app.cfg.HDCPath, app.cfg.ADBPath, func(st hdc.Status) {
 		app.handleUSBChange(st)
 	})
 	app.srv = server.New(app.cfg.Port, app.cfg.ChunkSizeMB, app.storeMgr, app.hdcMgr, mobileFS)
@@ -112,6 +116,12 @@ func (a *App) Startup(ctx context.Context) {
 		a.mu.Lock()
 		a.serverError = err.Error()
 		a.mu.Unlock()
+	} else {
+		prefPhonePort := a.cfg.Port
+		if prefPhonePort == config.AutoPort {
+			prefPhonePort = config.DefaultPort
+		}
+		a.hdcMgr.SetPort(a.srv.Port(), prefPhonePort, a.srv.AutoAssigned())
 	}
 
 	a.hdcMgr.Start(ctx)
@@ -287,10 +297,19 @@ func (a *App) MediaHandler() http.Handler {
 			return
 		}
 		if r.URL.Path == "/qr.png" {
-			a.mu.RLock()
-			port := a.cfg.Port
-			a.mu.RUnlock()
-			phoneURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+			st := a.hdcMgr.Status()
+			phoneURL := st.PhoneURL
+			if phoneURL == "" {
+				phoneURL = fmt.Sprintf("http://127.0.0.1:%d", a.srv.Port())
+			}
+			if requested := strings.TrimSpace(r.URL.Query().Get("url")); requested != "" {
+				for _, ep := range st.PhoneURLs {
+					if ep.URL == requested {
+						phoneURL = requested
+						break
+					}
+				}
+			}
 			qr, err := qrcode.New(phoneURL, qrcode.Medium)
 			if err != nil {
 				http.Error(w, "qr error", http.StatusInternalServerError)
@@ -530,10 +549,24 @@ func (a *App) OpenURL(rawURL string) error {
 	return openExternalURL(u.String())
 }
 
-// ReconnectUSB triggers an immediate USB & rport health check.
+// ReconnectUSB triggers an immediate USB & channel health check.
 func (a *App) ReconnectUSB() bool {
 	a.hdcMgr.Reconnect()
 	return true
+}
+
+// OpenOnPhone launches the live Kuaichuan web URL directly in the browser on connected ADB / HDC phones.
+func (a *App) OpenOnPhone() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	n, err := a.hdcMgr.OpenURLOnPhones(ctx)
+	if err != nil {
+		return "", err
+	}
+	if n == 1 {
+		return "已在手机端自动打开快传网页", nil
+	}
+	return fmt.Sprintf("已在 %d 台手机上自动打开快传网页", n), nil
 }
 
 // ChooseReceiveDir opens a directory picker to change where phone uploads are saved.
@@ -565,7 +598,7 @@ func (a *App) ChooseReceiveDir() (string, error) {
 	return dir, nil
 }
 
-// UpdateConfig persists port and custom hdc.exe / adb.exe path settings.
+// UpdateConfig persists port (0 = auto) and custom hdc.exe / adb.exe paths, applying changes immediately.
 func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, error) {
 	a.mu.Lock()
 	next := a.cfg
@@ -581,6 +614,24 @@ func (a *App) UpdateConfig(port int, hdcPath, adbPath string) (config.Config, er
 		if err := config.Save(cfgPath, next); err != nil {
 			return next, err
 		}
+	}
+
+	if a.srv != nil {
+		actualPort, shifted, err := a.srv.Restart(next.Port)
+		if err != nil {
+			a.mu.Lock()
+			a.serverError = err.Error()
+			a.mu.Unlock()
+			return next, err
+		}
+		a.mu.Lock()
+		a.serverError = ""
+		a.mu.Unlock()
+		prefPhonePort := next.Port
+		if prefPhonePort == config.AutoPort {
+			prefPhonePort = config.DefaultPort
+		}
+		a.hdcMgr.SetPort(actualPort, prefPhonePort, shifted)
 	}
 	a.hdcMgr.SetToolPaths(next.HDCPath, next.ADBPath)
 	return next, nil
@@ -658,29 +709,50 @@ func (a *App) applyClipboardPayload(p clipboard.Payload) (string, error) {
 }
 
 func (a *App) handleUSBChange(st hdc.Status) {
+	if a.srv != nil {
+		a.srv.SyncUSBNetIPs(st.USBNetIPs)
+	}
 	if a.tray != nil {
 		tip := "USB 快传 · 等待手机 USB 连接"
 		switch st.State {
 		case hdc.StateConnected:
-			eng := strings.ToUpper(st.Engine)
-			if eng == "" {
-				eng = "USB"
-			}
+			eng := engineDisplayLabel(st.Engine)
 			if st.OSVersion != "" {
 				tip = fmt.Sprintf("USB 快传 · 已连接 [%s] %s", eng, st.OSVersion)
 			} else {
-				tip = fmt.Sprintf("USB 快传 · %s 隧道已连接", eng)
+				tip = fmt.Sprintf("USB 快传 · %s 已连接", eng)
 			}
 		case hdc.StateUnauthorized:
 			tip = "USB 快传 · 请在手机上允许 USB 调试"
+		case hdc.StateNeedsSetup:
+			tip = "USB 快传 · 检测到 iPhone，请开启个人热点"
 		case hdc.StateConnecting:
-			tip = "USB 快传 · 正在建立 USB 隧道"
+			tip = "USB 快传 · 正在建立 USB 通道"
 		}
 		a.tray.SetTooltip(tip)
 	}
 	a.emitDesktop(DesktopEvent{Type: "usb_status", USB: &st})
 	if a.srv != nil {
 		a.srv.BroadcastEvent("usb_status", st)
+	}
+}
+
+func engineDisplayLabel(engine string) string {
+	switch engine {
+	case "ios_usb":
+		return "iPhone USB"
+	case "usb_net":
+		return "USB 网卡"
+	case "hdc":
+		return "HDC"
+	case "adb":
+		return "ADB"
+	case "hdc+adb":
+		return "HDC+ADB"
+	case "multi":
+		return "多设备"
+	default:
+		return "USB"
 	}
 }
 

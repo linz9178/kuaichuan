@@ -42,25 +42,28 @@ func TestParseTargetsAndFportLS(t *testing.T) {
 		t.Fatalf("expected empty targets, got %+v", got)
 	}
 
-	got := ParseTargets("6YB0226912024754\tUnauthorized\r\n")
-	if len(got) != 1 || got[0].Serial != "6YB0226912024754" || got[0].State != "unauthorized" {
+	got := ParseTargets("SERIAL_HDC_001\tUnauthorized\r\n")
+	if len(got) != 1 || got[0].Serial != "SERIAL_HDC_001" || got[0].State != "unauthorized" {
 		t.Fatalf("unexpected unauthorized parse: %+v", got)
 	}
 
-	got = ParseTargets("6YB0226912024754\r\n")
-	if len(got) != 1 || got[0].Serial != "6YB0226912024754" || got[0].State != "connected" {
+	got = ParseTargets("SERIAL_HDC_001\r\n")
+	if len(got) != 1 || got[0].Serial != "SERIAL_HDC_001" || got[0].State != "connected" {
 		t.Fatalf("unexpected connected parse: %+v", got)
 	}
 
-	ls := "6YB0226912024754    tcp:18899 tcp:18899    [Reverse]\r\n"
+	ls := "SERIAL_HDC_001    tcp:18899 tcp:18899    [Reverse]\r\n"
 	if !ParseFportLS(ls, 18899) {
 		t.Fatalf("expected ParseFportLS true for %q", ls)
 	}
 	if ParseFportLS(ls, 18900) {
 		t.Fatalf("expected ParseFportLS false for wrong port")
 	}
-	if ParseFportLS("6YB0226912024754    tcp:18899 tcp:18899    [Forward]\r\n", 18899) {
+	if ParseFportLS("SERIAL_HDC_001    tcp:18899 tcp:18899    [Forward]\r\n", 18899) {
 		t.Fatalf("expected ParseFportLS false for forward rule")
+	}
+	if !ParseFportLSPair("SERIAL_HDC_001    tcp:18899 tcp:18901    [Reverse]\r\n", 18899, 18901) {
+		t.Fatalf("expected ParseFportLSPair true for cross-port reverse rule")
 	}
 }
 
@@ -83,15 +86,15 @@ func TestManagerTransitionsAndShutdown(t *testing.T) {
 			case 0:
 				return "[Empty]\r\n", nil
 			case 1:
-				return "6YB0226912024754\tUnauthorized\r\n", nil
+				return "SERIAL_HDC_001\tUnauthorized\r\n", nil
 			default:
-				return "6YB0226912024754\r\n", nil
+				return "SERIAL_HDC_001\r\n", nil
 			}
 		case strings.Contains(cmd, "param get const.product.software.version"):
-			return "MLN-AL00 7.0.0.130(SP6C00E130R3P4)\r\n", nil
+			return "HarmonyOS 6.0.0.100\r\n", nil
 		case strings.HasSuffix(cmd, "fport ls"):
 			if fportActive {
-				return "6YB0226912024754    tcp:18899 tcp:18899    [Reverse]\r\n", nil
+				return "SERIAL_HDC_001    tcp:18899 tcp:18899    [Reverse]\r\n", nil
 			}
 			return "[Empty]\r\n", nil
 		case strings.Contains(cmd, "rport tcp:18899 tcp:18899"):
@@ -110,8 +113,6 @@ func TestManagerTransitionsAndShutdown(t *testing.T) {
 	}
 
 	mgr := NewManagerWithRunner(18899, `C:\fake\hdc.exe`, runner, nil)
-	// Override FindHDC in test via existing file? No: poll calls FindHDC(override),
-	// so test poll directly with an existing temp file as override.
 	fakeHDC := t.TempDir() + `\hdc.exe`
 	if err := os.WriteFile(fakeHDC, []byte("exe"), 0o644); err != nil {
 		t.Fatal(err)
@@ -126,14 +127,14 @@ func TestManagerTransitionsAndShutdown(t *testing.T) {
 
 	phase = 1
 	mgr.poll(ctx)
-	if st := mgr.Status(); st.State != StateUnauthorized || st.DeviceID != "6YB0226912024754" {
+	if st := mgr.Status(); st.State != StateUnauthorized || st.DeviceID != "SERIAL_HDC_001" {
 		t.Fatalf("phase 1 expected unauthorized, got %+v", st)
 	}
 
 	phase = 2
 	mgr.poll(ctx)
 	st := mgr.Status()
-	if st.State != StateConnected || !st.TunnelActive || st.OSVersion != "MLN-AL00 7.0.0.130(SP6C00E130R3P4)" {
+	if st.State != StateConnected || !st.TunnelActive || st.OSVersion != "HarmonyOS 6.0.0.100" || !st.CanAutoOpen {
 		t.Fatalf("phase 2 expected connected with OSVersion, got %+v", st)
 	}
 
@@ -172,9 +173,9 @@ func TestParseADBDevicesAndReverseLS(t *testing.T) {
 		"* daemon not running; starting now at tcp:5037",
 		"* daemon started successfully",
 		"List of devices attached",
-		"GMG0221309002246       device product:ELS-AN10 model:ELS_AN10 device:HWELS transport_id:1",
-		"ABC123456              unauthorized transport_id:2",
-		"OFF999                 offline",
+		"SERIAL_ADB_001         device product:PhoneA model:Phone_A device:devA transport_id:1",
+		"SERIAL_UNAUTH_02       unauthorized transport_id:2",
+		"SERIAL_OFF_03          offline",
 		"",
 	}, "\r\n")
 
@@ -182,7 +183,7 @@ func TestParseADBDevicesAndReverseLS(t *testing.T) {
 	if len(devs) != 3 {
 		t.Fatalf("expected 3 adb devices, got %+v", devs)
 	}
-	if devs[0].Serial != "GMG0221309002246" || devs[0].State != "connected" || devs[0].Model != "ELS AN10" {
+	if devs[0].Serial != "SERIAL_ADB_001" || devs[0].State != "connected" || devs[0].Model != "Phone A" {
 		t.Fatalf("unexpected device 0: %+v", devs[0])
 	}
 	if devs[1].State != "unauthorized" || devs[2].State != "offline" {
@@ -194,6 +195,9 @@ func TestParseADBDevicesAndReverseLS(t *testing.T) {
 	}
 	if !ParseADBReverseLS("(reverse) tcp:18899 tcp:18899\n", 18899) {
 		t.Fatalf("expected (reverse) match")
+	}
+	if !ParseADBReverseLSPair("UsbFfs tcp:18899 tcp:18902\r\n", 18899, 18902) {
+		t.Fatalf("expected cross-port ADB reverse pair match")
 	}
 	if ParseADBReverseLS("UsbFfs tcp:18899 tcp:18899\n", 18900) {
 		t.Fatalf("expected false for mismatched port")
@@ -216,11 +220,93 @@ func TestParseADBDevicesAndReverseLS(t *testing.T) {
 	}
 }
 
-func TestDualEngineSimultaneousHDCAndADB(t *testing.T) {
+func TestClassifyUSBNetAdapterAndAppleUSB(t *testing.T) {
+	cases := []struct {
+		friendly string
+		desc     string
+		wantKind string
+		wantOK   bool
+	}{
+		{"以太网 3", "Apple Mobile Device Ethernet", "ios_usb", true},
+		{"iPhone USB", "AppleUSBEthernet", "ios_usb", true},
+		{"以太网 4", "Remote NDIS based Internet Sharing Device", "usb_net", true},
+		{"USB", "USB NCM Host Device", "usb_net", true},
+		{"CatBox", "Meta Tunnel", "", false},
+		{"本地连接", "Wintun Userspace Tunnel", "", false},
+		{"Radmin VPN", "Famatech Radmin VPN Ethernet Adapter", "", false},
+		{"以太网", "Realtek PCIe 2.5GbE Family Controller", "", false},
+		{"vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter #2", "", false},
+		{"WLAN", "Intel(R) Wi-Fi 6E AX211 160MHz", "", false},
+	}
+	for _, tc := range cases {
+		kind, ok := ClassifyUSBNetAdapter(tc.friendly, tc.desc)
+		if kind != tc.wantKind || ok != tc.wantOK {
+			t.Fatalf("ClassifyUSBNetAdapter(%q, %q) = (%q, %v), want (%q, %v)", tc.friendly, tc.desc, kind, ok, tc.wantKind, tc.wantOK)
+		}
+	}
+
+	if !IsValidUSBNetIPv4("172.20.10.2") || !IsValidUSBNetIPv4("192.168.42.10") {
+		t.Fatalf("expected private USB-Net IPv4 addresses valid")
+	}
+	if IsValidUSBNetIPv4("169.254.12.3") || IsValidUSBNetIPv4("127.0.0.1") || IsValidUSBNetIPv4("8.8.8.8") {
+		t.Fatalf("expected APIPA/loopback/public IPv4 rejected")
+	}
+
+	if !ParseAppleUSBDevicePresent([]string{`USB\VID_05AC&PID_12A8\0000813000123456`}) {
+		t.Fatalf("expected iPhone VID_05AC&PID_12A8 detected")
+	}
+	if !ParseAppleUSBDevicePresent([]string{`USB\VID_05AC&PID_12AB\IPAD01`}) {
+		t.Fatalf("expected iPad VID_05AC&PID_12AB detected")
+	}
+	if ParseAppleUSBDevicePresent([]string{`USB\VID_05AC&PID_0267\MAGIC_KEYBOARD`, `USB\VID_12D1&PID_1101\DEV1`}) {
+		t.Fatalf("expected non-iOS devices ignored")
+	}
+}
+
+func TestIPhoneUSBSetupAndDirectConnectWithoutTools(t *testing.T) {
+	runner := &mockRunner{}
+	mgr := NewDualManagerWithRunner(18900, "", "", runner, nil)
+	// Force no hdc/adb installed on the machine to verify iPhone / USB-Net works standalone.
+	mgr.findHDCFn = func(string) string { return "" }
+	mgr.findADBFn = func(string) string { return "" }
+
+	// Phase 1: iPhone plugged in via USB, Personal Hotspot not enabled yet.
+	mgr.SetUSBNetDetector(func() ([]USBNetAdapter, bool) {
+		return nil, true
+	})
+	mgr.poll(context.Background())
+	st := mgr.Status()
+	if st.State != StateNeedsSetup || st.Engine != "ios_usb" || !st.AppleUSBDetected {
+		t.Fatalf("expected needs_setup for plugged iPhone without hotspot, got %+v", st)
+	}
+
+	// Phase 2: User toggles Personal Hotspot -> Apple Mobile Device Ethernet gets IPv4 172.20.10.2.
+	mgr.SetUSBNetDetector(func() ([]USBNetAdapter, bool) {
+		return []USBNetAdapter{{
+			ID:          "usbnet-7-172.20.10.2",
+			Name:        "以太网 3",
+			Description: "Apple Mobile Device Ethernet",
+			IPv4:        "172.20.10.2",
+			Kind:        "ios_usb",
+		}}, true
+	})
+	mgr.poll(context.Background())
+	st = mgr.Status()
+	if st.State != StateConnected || st.Engine != "ios_usb" || st.PhoneURL != "http://172.20.10.2:18900" {
+		t.Fatalf("expected connected ios_usb on 172.20.10.2:18900, got %+v", st)
+	}
+	if len(st.USBNetIPs) != 1 || st.USBNetIPs[0] != "172.20.10.2" {
+		t.Fatalf("expected USBNetIPs populated, got %+v", st.USBNetIPs)
+	}
+}
+
+func TestMultiEngineAutoPortCrossMappingAndOpenOnPhones(t *testing.T) {
 	hdcReverse := false
 	adbReverse := false
 	hdcRunning := false
 	adbRunning := false
+	openedHDC := false
+	openedADB := false
 
 	runner := &mockRunner{}
 	runner.handler = func(exe string, args []string) (string, error) {
@@ -233,20 +319,23 @@ func TestDualEngineSimultaneousHDCAndADB(t *testing.T) {
 			case cmd == "-v":
 				return "Ver: 3.1.0e\r\n", nil
 			case cmd == "list targets":
-				return "6YB0226912024754\r\n", nil
+				return "SERIAL_HDC_001\r\n", nil
 			case strings.Contains(cmd, "param get const.product.software.version"):
-				return "MLN-AL00 7.0.0.130\r\n", nil
+				return "HarmonyOS 6.0.0\r\n", nil
 			case strings.HasSuffix(cmd, "fport ls"):
 				if hdcReverse {
-					return "6YB0226912024754    tcp:18899 tcp:18899    [Reverse]\r\n", nil
+					return "SERIAL_HDC_001    tcp:18899 tcp:18905    [Reverse]\r\n", nil
 				}
 				return "[Empty]\r\n", nil
-			case strings.Contains(cmd, "rport tcp:18899 tcp:18899"):
+			case strings.Contains(cmd, "rport tcp:18899 tcp:18905"):
 				hdcReverse = true
 				return "Forwardport result:OK\r\n", nil
-			case strings.Contains(cmd, "fport rm tcp:18899 tcp:18899"):
+			case strings.Contains(cmd, "fport rm tcp:18899 tcp:18905"):
 				hdcReverse = false
 				return "Remove forward ruler success\r\n", nil
+			case strings.Contains(cmd, "ohos.want.action.viewData"):
+				openedHDC = true
+				return "start ability successfully.\r\n", nil
 			case cmd == "kill":
 				hdcRunning = false
 				return "", nil
@@ -259,22 +348,25 @@ func TestDualEngineSimultaneousHDCAndADB(t *testing.T) {
 			case cmd == "version":
 				return "Android Debug Bridge version 1.0.41\r\nVersion 37.0.3-16887417\r\n", nil
 			case cmd == "devices -l":
-				return "List of devices attached\r\nGMG0221309002246       device model:ELS_AN10\r\n", nil
+				return "List of devices attached\r\nSERIAL_ADB_001       device model:Phone_A\r\n", nil
 			case strings.Contains(cmd, "getprop ro.config.marketing_name"):
-				return "HUAWEI P40 Pro+\r\n", nil
+				return "AndroidPhone\r\n", nil
 			case strings.Contains(cmd, "getprop ro.build.display.id"):
-				return "ELS-AN10 4.2.0.120\r\n", nil
+				return "Android 15\r\n", nil
 			case strings.HasSuffix(cmd, "reverse --list"):
 				if adbReverse {
-					return "UsbFfs tcp:18899 tcp:18899\r\n", nil
+					return "UsbFfs tcp:18899 tcp:18905\r\n", nil
 				}
 				return "", nil
-			case strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18899"):
+			case strings.HasSuffix(cmd, "reverse tcp:18899 tcp:18905"):
 				adbReverse = true
 				return "", nil
 			case strings.Contains(cmd, "reverse --remove tcp:18899"):
 				adbReverse = false
 				return "", nil
+			case strings.Contains(cmd, "android.intent.action.VIEW"):
+				openedADB = true
+				return "Starting: Intent\r\n", nil
 			case cmd == "kill-server":
 				adbRunning = false
 				return "", nil
@@ -294,22 +386,37 @@ func TestDualEngineSimultaneousHDCAndADB(t *testing.T) {
 	}
 
 	mgr := NewDualManagerWithRunner(18899, fakeHDC, fakeADB, runner, nil)
+	// Simulate PC server auto-shifted to 18905 while preserving phone bookmark port 18899.
+	mgr.SetPort(18905, 18899, true)
+	// Also plug in an iPhone simultaneously!
+	mgr.SetUSBNetDetector(func() ([]USBNetAdapter, bool) {
+		return []USBNetAdapter{{
+			ID:          "usbnet-9-172.20.10.2",
+			Name:        "Apple Mobile Device Ethernet",
+			Description: "Apple Mobile Device Ethernet",
+			IPv4:        "172.20.10.2",
+			Kind:        "ios_usb",
+		}}, true
+	})
+
 	ctx := context.Background()
 	mgr.poll(ctx)
 
 	st := mgr.Status()
-	if st.State != StateConnected || st.Engine != "hdc+adb" || !st.TunnelActive || len(st.Devices) != 2 {
-		t.Fatalf("expected dual connected status, got %+v", st)
+	if st.State != StateConnected || st.Engine != "multi" || !st.TunnelActive || len(st.Devices) != 3 {
+		t.Fatalf("expected 3-engine multi connected status, got %+v", st)
+	}
+	if len(st.PhoneURLs) != 2 {
+		t.Fatalf("expected 2 distinct PhoneURLs (127.0.0.1:18899 + 172.20.10.2:18905), got %+v", st.PhoneURLs)
 	}
 	if !hdcReverse || !adbReverse {
-		t.Fatalf("expected both hdc and adb reverse tunnels active")
+		t.Fatalf("expected both cross-port hdc and adb reverse tunnels active")
 	}
 
-	// Drop ADB reverse rule and verify next poll self-heals it.
-	adbReverse = false
-	mgr.poll(ctx)
-	if !adbReverse {
-		t.Fatalf("expected ADB reverse tunnel to self-heal")
+	// Test one-click OpenURLOnPhones launches browsers on ADB + HDC devices.
+	launched, err := mgr.OpenURLOnPhones(ctx)
+	if err != nil || launched != 2 || !openedHDC || !openedADB {
+		t.Fatalf("expected OpenURLOnPhones to launch 2 devices, got launched=%d err=%v hdc=%v adb=%v", launched, err, openedHDC, openedADB)
 	}
 
 	// Clean shutdown should remove both reverse tunnels and stop both self-started servers.

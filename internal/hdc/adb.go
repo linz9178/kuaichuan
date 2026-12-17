@@ -64,16 +64,25 @@ func ParseADBDevices(out string) []ADBTarget {
 	return targets
 }
 
-// ParseADBReverseLS checks whether `adb -s <serial> reverse --list` contains an active rule for port.
+// ParseADBReverseLS checks whether `adb -s <serial> reverse --list` contains an active rule for port -> port.
 func ParseADBReverseLS(out string, port int) bool {
-	spec := fmt.Sprintf("tcp:%d", port)
+	return ParseADBReverseLSPair(out, port, port)
+}
+
+// ParseADBReverseLSPair checks whether `adb reverse --list` contains an active rule mapping remotePort -> localPort.
+func ParseADBReverseLSPair(out string, remotePort, localPort int) bool {
+	remoteSpec := fmt.Sprintf("tcp:%d", remotePort)
+	localSpec := fmt.Sprintf("tcp:%d", localPort)
 	for _, rawLine := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
-		if strings.Count(line, spec) >= 2 {
-			return true
+		fields := strings.Fields(line)
+		for i := 0; i+1 < len(fields); i++ {
+			if fields[i] == remoteSpec && fields[i+1] == localSpec {
+				return true
+			}
 		}
 	}
 	return false
